@@ -1,5 +1,11 @@
 #!/bin/bash
 
+case "${1:-mid360}" in
+    mid360) profile=launch_config.yaml ;;
+    airy)   profile=launch_config_airy.yaml ;;
+    *) printf 'Usage: %s [mid360|airy]\n' "$0" >&2; exit 2 ;;
+esac
+
 sleep 3
 if ! source /opt/ros/noetic/setup.bash ||
    ! source "$HOME/ego_ws/devel/setup.bash" --extend ||
@@ -15,7 +21,7 @@ launch_tab() {
 }
 
 sdk_dir=$(rospack find spikive_control_sdk) || exit 1
-manager_config="$sdk_dir/config/manager/launch_config_airy.yaml"
+manager_config="$sdk_dir/config/manager/$profile"
 launch_tab "Spikive Control SDK" roslaunch spikive_control_sdk spikive_control_sdk.launch \
     drone_id:=2 enable_manager:=true "manager_config:=$manager_config"
 

@@ -19,6 +19,8 @@ roslaunch spikive_control_sdk spikive_control_sdk.launch drone_id:=2
 
 ### Manager 启停接口
 
+Orin 登录启动脚本默认加载 MID360 配置，对应 Livox 驱动的 `msg_MID360s.launch`。手动启动 MID360 用 `bash /home/colman/start_up.sh mid360`，Airy 用 `bash /home/colman/start_up.sh airy`。Airy 开机自启时，将 GNOME 启动项的 Exec 行设为 `Exec=/home/colman/start_up.sh airy`。
+
 独立启动 Manager 可执行 `roslaunch spikive_control_sdk manager.launch drone_id:=2`。默认使用 MID360 配置，传入 `config:=<YAML绝对路径>` 可选择 Airy 或 S10 Ultra。统一 launch 对应参数为 `manager_config`。三个机型文件位于 [config/manager](config/manager)。
 
 地面站和第三方客户端通过同步服务 `/drone_{id}_manage_launch` 调用 `All` 或配置中的单项名称。START=1，STOP=2。运行状态由 `/drone_{id}_auto_manager_status` 发布。首次调用等待操作结束，重复请求按下表处理。
