@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real rosbag recording on an isolated master, with no recording backend."""
+import fcntl
 import glob
 import io
 import os
@@ -77,7 +78,7 @@ class Recording(unittest.TestCase):
             self.client.send_goal(RecordGoal(cmd=2, timeout=5))
             self.client.wait_for_result(rospy.Duration(6))
 
-    def command(self, goal, code=0):
+    def command(self, goal, code=0, terminal_feedback=True):
         offset = len(self.feedbacks)
         self.client.send_goal(goal)
         self.assertTrue(self.client.wait_for_result(rospy.Duration(6)))
@@ -86,7 +87,7 @@ class Recording(unittest.TestCase):
         self.assertEqual(result.success, code == 0)
         # feedback/result 属于两个 TCPROS 连接，result 可能先到；已 DONE 的
         # SimpleActionClient 会忽略晚到 feedback，用原话题核对实际发布内容。
-        if code == 0:
+        if code == 0 and terminal_feedback:
             terminal = 1 if goal.cmd == 1 else 3
             self.assertTrue(wait_for(lambda: terminal in self.feedbacks[offset:]))
         return result, self.feedbacks[offset:]
@@ -104,6 +105,10 @@ class Recording(unittest.TestCase):
                     if code == 1: return pid
                 except Exception: pass  # master can temporarily retain a stopped child registration
         return None
+
+    def test_00_idle_stop(self):
+        result, _ = self.command(RecordGoal(cmd=2), terminal_feedback=False)
+        self.assertEqual((result.state, result.target), ('idle', ''))
 
     def test_01_exact_topics_and_original_message(self):
         self.odom.publish(Odometry())
@@ -139,12 +144,30 @@ class Recording(unittest.TestCase):
     def test_02_empty_invalid_topics_and_stop_arguments(self):
         for topics in [['odom'], ['/record_test/.*'], ['/record_test/odom', '/record_test/odom']]:
             self.start(topics, code=19)
-        self.command(RecordGoal(cmd=2, timeout=1), 12)
-        self.start()
-        self.start(code=21)
+        client = actionlib.SimpleActionClient('/nav/map/record', RecordAction)
+        self.assertTrue(client.wait_for_server(rospy.Duration(5)))
+        goal = RecordGoal(cmd=1, bag_path=self.root, bag_name=self.name,
+                          topics=['/record_test/text', '/record_test/odom'])
+        client.send_goal(goal)
+        self.assertTrue(wait_for(lambda: client.get_state() == GoalStatus.ACTIVE))
+        goal.bag_path += '/.'
+        goal.topics.reverse()
+        duplicate, _ = self.command(goal, terminal_feedback=False)
+        self.assertEqual((duplicate.state, duplicate.target), ('starting', self.target))
+        self.assertTrue(client.wait_for_result(rospy.Duration(5)))
+        self.assertEqual(client.get_result().state, 'recording')
+        pid = self.worker_pid()
+        duplicate, _ = self.command(goal, terminal_feedback=False)
+        self.assertEqual((duplicate.state, duplicate.target), ('recording', self.target))
+        self.assertEqual(pid, self.worker_pid())
+        self.assertEqual(len(glob.glob(os.path.join(self.root, self.name + '*.bag.active'))), 1)
+        self.assertEqual(self.start(code=21)[0].state, 'conflict')
         self.command(RecordGoal(cmd=2, topics=['/record_test/other'], timeout=1), 19)
         self.command(RecordGoal(cmd=2, bag_name='other', timeout=1), 19)
         self.command(RecordGoal(cmd=2, timeout=3))
+
+        saved, _ = self.command(RecordGoal(cmd=2), terminal_feedback=False)
+        self.assertEqual((saved.state, saved.target), ('saved', self.target))
 
     def test_03_topic_can_appear_after_start(self):
         self.start(['/record_test/late'])
@@ -179,15 +202,19 @@ class Recording(unittest.TestCase):
         pid = self.worker_pid(); self.assertIsNotNone(pid)
         os.kill(pid, signal.SIGSTOP); self.resumed_pid = pid
         self.command(RecordGoal(cmd=2, timeout=.1), 2)
+        repeated, _ = self.command(RecordGoal(cmd=2), terminal_feedback=False)
+        self.assertEqual((repeated.state, repeated.target), ('closing', self.target))
         os.kill(pid, signal.SIGCONT); self.resumed_pid = None
         self.assertTrue(wait_for(lambda: os.path.isfile(self.target)))
         self.assertTrue(wait_for(lambda: self.worker_pid() is None))
-        self.assertEqual(self.client.get_result().error_code, 2)
+        self.assertEqual(self.client.get_result().state, "closing")
 
     def test_07_destination_created_during_recording_is_preserved(self):
         self.start()
         with open(self.target, 'w') as out: out.write('do not overwrite')
         result, _ = self.command(RecordGoal(cmd=2, timeout=3), 99)
+        repeated, _ = self.command(RecordGoal(cmd=2), 99)
+        self.assertEqual((repeated.state, repeated.target, repeated.message), ('failed', self.target, result.message))
         self.assertIn('data retained:', result.message)
         with open(self.target) as source: self.assertEqual(source.read(), 'do not overwrite')
         retained = result.message.split('data retained: ', 1)[1]
@@ -260,7 +287,25 @@ class Recording(unittest.TestCase):
         self.assertTrue(glob.glob(prefix + '_*.bag.active'))
         self.assertFalse(os.path.exists(self.target))
         offset = len(self.merge_progress)
-        self.command(RecordGoal(cmd=2, timeout=5))
+        # Hold a Linux file lease on a closed split until the merge has begun.
+        # This keeps the duplicate-STOP assertion independent of disk speed.
+        first = open(prefix + '_0.bag', 'r+b')
+        self.addCleanup(first.close)
+        old_handler = signal.signal(signal.SIGIO, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGIO, old_handler)
+        client = actionlib.SimpleActionClient('/nav/map/record', RecordAction)
+        self.assertTrue(client.wait_for_server(rospy.Duration(5)))
+        fcntl.fcntl(first, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        try:
+            client.send_goal(RecordGoal(cmd=2, timeout=10))
+            self.assertTrue(wait_for(lambda: len(self.merge_progress) > offset))
+            duplicate, _ = self.command(RecordGoal(cmd=2), terminal_feedback=False)
+            self.assertEqual((duplicate.state, duplicate.target), ('merging', self.target))
+            self.assertFalse(os.path.exists(self.target))
+        finally:
+            fcntl.fcntl(first, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        self.assertTrue(client.wait_for_result(rospy.Duration(5)))
+        self.assertEqual((client.get_result().state, client.get_result().target), ('saved', self.target))
         self.assertTrue(wait_for(lambda: any(done == total and total > 1 for done, total
                                             in self.merge_progress[offset:])))
         progress = self.merge_progress[offset:]

@@ -5,6 +5,7 @@
 #include <boost/filesystem.hpp>
 #include <rosbag/recorder.h>
 #include <std_msgs/String.h>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -129,8 +130,33 @@ public:
   }
 
 private:
+  RecordResult result(bool success, ErrorCode code, const std::string& text,
+                      const std::string& state, const std::string& target = {}) const
+  {
+    auto value = makeResult<RecordResult>(success, code, text);
+    value.state = state;
+    value.target = target;
+    return value;
+  }
+
   void reject(Handle h, ErrorCode code, const std::string& text)
-  { h.setRejected(makeResult<RecordResult>(false, code, text), text); }
+  {
+    h.setRejected(result(false, code, text, code == ERR_BUSY ? "conflict" : "rejected"), text);
+  }
+
+  void reply(Handle h, const std::string& state, const std::string& text, const std::string& target)
+  {
+    h.setAccepted();
+    if (state == "merging")
+    {
+      RecordFeedback progress;
+      progress.state = MERGING;
+      progress.completed_parts = progress_.completed.load();
+      progress.total_parts = progress_.total.load();
+      h.publishFeedback(progress);
+    }
+    h.setSucceeded(result(true, OK, text, state, target), text);
+  }
 
   void startWorker(const std::vector<std::string>& topics)
   {
@@ -179,34 +205,59 @@ private:
     pollChild();
     pollMerge();
     const auto req = h.getGoal();
-    if (active_ || merge_.valid()) { reject(h, ERR_BUSY, "A record command or merge is active"); return; }
     if ((req->cmd != 1 && req->cmd != 2) || !TaskDeadline::valid(req->timeout))
     { reject(h, ERR_PARAM_INVALID, "cmd must be 1/2 and timeout finite/nonnegative"); return; }
     if (req->cmd == 1)
     {
-      const auto& topics = req->topics.empty() ? default_topics_ : req->topics;
-      if (pid_ > 0) { reject(h, ERR_BUSY, "SDK recording is already active; stop with cmd=2 first"); return; }
-      if (!ros::Time::isValid()) { reject(h, ERR_PRECHECK_FAILED, "Require valid ROS time"); return; }
+      if (merge_.valid() || (pid_ > 0 && stopping_))
+      { reject(h, ERR_BUSY, "Current recording is closing or merging"); return; }
+      auto topics = req->topics.empty() ? default_topics_ : req->topics;
+      const auto& directory = req->bag_path.empty() ? output_directory_ : req->bag_path;
       try
       {
         validateRecordingTopics(topics);
-        const auto& directory = req->bag_path.empty() ? output_directory_ : req->bag_path;
+        std::sort(topics.begin(), topics.end());
+        if (pid_ > 0)
+        {
+          namespace fs = boost::filesystem;
+          if (topics != session_topics_ || req->bag_name != fs::path(destination_).stem().string() ||
+              !fs::path(directory).is_absolute() || directory.find('\0') != std::string::npos ||
+              !fs::is_directory(directory) || fs::canonical(directory) != fs::path(destination_).parent_path())
+          { reject(h, ERR_BUSY, "Recording parameters conflict with " + destination_); return; }
+          reply(h, ready_ ? "recording" : "starting",
+                std::string(ready_ ? "Already recording: " : "Recording is starting: ") + destination_, destination_);
+          return;
+        }
+        if (!ros::Time::isValid()) { reject(h, ERR_PRECHECK_FAILED, "Require valid ROS time"); return; }
         destination_ = recordingDestination(directory, req->bag_name);
       }
       catch (const std::exception& e) { reject(h, ERR_PARAM_INVALID, e.what()); return; }
       try { startWorker(topics); }
       catch (const std::exception& e) { reject(h, ERR_INTERNAL, e.what()); return; }
+      session_topics_ = std::move(topics);
     }
     else
     {
       if (!req->topics.empty() || !req->bag_path.empty() || !req->bag_name.empty())
       { reject(h, ERR_PARAM_INVALID, "cmd=2 uses the current session; leave topics/bag_path/bag_name empty"); return; }
-      if (pid_ <= 0)
+      if (merge_.valid() || (pid_ > 0 && stopping_))
       {
-        reject(h, last_error_.empty() ? ERR_PRECHECK_FAILED : ERR_INTERNAL,
-               last_error_.empty() ? "No SDK recording to stop" : last_error_);
+        const std::string phase = merge_.valid() ? "merging" : "closing";
+        reply(h, phase, "Recording is " + phase + ": " + destination_, destination_);
         return;
       }
+      if (pid_ <= 0)
+      {
+        if (!last_error_.empty())
+          h.setRejected(result(false, ERR_INTERNAL, last_error_, "failed", last_target_), last_error_);
+        else if (last_target_.empty())
+          reply(h, "idle", "No SDK recording", "");
+        else
+          reply(h, "saved", "Bag saved: " + last_target_, last_target_);
+        return;
+      }
+      if (active_ && command_ == 1)
+      { reject(h, ERR_BUSY, "Recording start command is still active"); return; }
       // 启动命令已取消/超时时也允许停止。先等子进程安装 SIGINT 处理器并打开文件。
       stopping_ = true;
       if (ready_) ::kill(pid_, SIGINT);
@@ -288,6 +339,7 @@ private:
 
   void finishSave()
   {
+    last_target_ = destination_;
     publishSessionFeedback();
     if (!last_error_.empty()) ROS_ERROR_STREAM(last_error_);
     expire();
@@ -333,8 +385,10 @@ private:
     feedback.completed_parts = progress_.completed.load();
     feedback.total_parts = progress_.total.load();
     goal_.publishFeedback(feedback);
-    const auto result = makeResult<RecordResult>(success, code, text);
-    if (success) goal_.setSucceeded(result); else goal_.setAborted(result);
+    const std::string state = success ? (command_ == 1 ? "recording" : "saved") :
+                              (code == ERR_TIMEOUT ? "unknown" : "failed");
+    const auto response = result(success, code, text, state, destination_);
+    if (success) goal_.setSucceeded(response); else goal_.setAborted(response);
     active_ = false;
   }
 
@@ -347,8 +401,8 @@ private:
   void onCancel(Handle h)
   {
     if (!active_ || h != goal_) return;
-    goal_.setCanceled(makeResult<RecordResult>(false, ERR_CANCELLED,
-      "Tracking cancelled; use cmd=2 to stop a running recording; a stop already requested continues"));
+    goal_.setCanceled(result(false, ERR_CANCELLED,
+      "Tracking cancelled; use cmd=2 to stop a running recording; a stop already requested continues", "unknown", destination_));
     active_ = false;
   }
 
@@ -367,8 +421,8 @@ private:
   unsigned command_{0};
   std::uint64_t sequence_{0};
   std::uint64_t split_size_bytes_{0};
-  std::vector<std::string> default_topics_;
-  std::string output_directory_;
+  std::vector<std::string> default_topics_, session_topics_;
+  std::string output_directory_, last_target_;
   ros::Publisher output_directory_pub_;
   ros::Publisher session_feedback_pub_;
   RecordFeedback last_session_feedback_;

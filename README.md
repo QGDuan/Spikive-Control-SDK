@@ -21,7 +21,16 @@ roslaunch spikive_control_sdk spikive_control_sdk.launch drone_id:=2
 
 独立启动 Manager 可执行 `roslaunch spikive_control_sdk manager.launch drone_id:=2`。默认使用 MID360 配置，传入 `config:=<YAML绝对路径>` 可选择 Airy 或 S10 Ultra。统一 launch 对应参数为 `manager_config`。三个机型文件位于 [config/manager](config/manager)。
 
-地面站通过同步服务 `/drone_{id}_manage_launch` 调用 `All`，START=1、STOP=2。服务返回后检查 success 和 message。兼容的命令和状态 topic 为 `/drone_{id}_command_topic` 和 `/drone_{id}_auto_manager_status`，消息类型为 `spikive_control_sdk/Command` 和 `spikive_control_sdk/AutoManager`。单项调用使用同步服务 `/drone_{id}_manage_launch`，类型为 `spikive_control_sdk/ManageLaunch`。
+地面站和第三方客户端通过同步服务 `/drone_{id}_manage_launch` 调用 `All` 或配置中的单项名称。START=1，STOP=2。运行状态由 `/drone_{id}_auto_manager_status` 发布。首次调用等待操作结束，重复请求按下表处理。
+
+| 响应 state | 客户端行为 |
+| --- | --- |
+| `starting` / `stopping` | 同一项的同向操作执行中，success=true。继续观察状态，首次请求仍将收到最终结果 |
+| `ready` / `stopped` | 目标已达成，success=true。地面站收到 stopped 后清理运行界面 |
+| `conflict` | 另一项或相反方向正在执行，success=false |
+| `rejected` / `failed` / `unknown` | 查看 message 和 unready_dependencies。分别表示准入拒绝、执行失败、准入时无法读取 ROS 节点注册表 |
+
+**ROS1 升级**　删除了 `Command.msg` 和 `AutoManager.command`，并扩展了 `ManageLaunch` 响应和 `Record` 结果。AutoManager、ManageLaunch、RecordResult 及包含该结果的 Action 类型的 MD5 已改变。用同一版源码在干净 Catkin 工作区重编 SDK 和引用这些类型的原生客户端，重新 source 工作区并重启节点、Bridge 与地面站。录包 Goal 的字段和主题保持兼容。
 
 ```bash
 # operation=1 启动 Planner，operation=2 只关闭 Planner
@@ -33,7 +42,7 @@ rosservice call /drone_2_manage_launch "{launch_name: 'Planner', operation: 2}"
 
 - `launch_name` 取当前 YAML 中的启动项名，区分大小写。启动前检查全部直接依赖；依赖未就绪时返回 `success=false` 和 `unready_dependencies`。启动成功表示目标节点已注册并经过配置的就绪延时。
 - 关闭只清理目标进程组，返回前检查目标节点退出。上游和下游继续运行。对本 Manager 已启动的就绪项重复启动或对已停止项重复关闭，可返回成功。其他进程持有同名节点时返回失败及原因。
-- 单项与整套操作串行。忙时返回拒绝原因。新鲜的 `/mavros/state` 为 armed 时拒绝启停；状态缺失或超过 3 秒时只允许启动。单独停止 MavRos 后，要恢复 MAVROS 状态才能再次执行关闭请求。
+- 单项与整套操作串行。新鲜的 `/mavros/state` 为 armed 时拒绝操作。状态缺失或超过 3 秒时，实际关闭进程仍需等待新鲜状态。若目标已经没有受管进程组和注册节点，重复停止可直接确认 stopped。
 - 部分运行时 `mode=partial`、`is_active=false`。整套启动可补齐缺项，整套停止会按逆序回收 Manager 持有的启动项。
 
 - [v1.6 同事交接入口](docs/交接说明_V1.6.md)

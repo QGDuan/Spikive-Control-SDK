@@ -1,6 +1,6 @@
 # 地面站 SDK 迁移计划
 
-2026-11-30 修订。本文承接此前评审的两阶段迁移计划。当前交付为设计文档，以下实现与验收待执行。十项业务的目标时序、返回语义及周期边界见[接口业务设计](地面站SDK接口业务设计.md)。
+2026-11-30 修订。本文承接此前评审的两阶段迁移计划。阶段一已完成本地实现，待实机手动验收。阶段二待实施。十项业务的目标时序、返回语义及周期边界见[接口业务设计](地面站SDK接口业务设计.md)。
 
 ## 目标与约束
 
@@ -12,6 +12,47 @@
 - Python 改动集中在服务准入与重复请求反馈。All 和单项分别核对进程归属、依赖和停止联锁。相同请求返回对应阶段，相反操作返回冲突。
 - 清理官方地面站遗留的 bag_record_start、bag_record_stop、bag_record_status 配置与解析。C++ Record 统一承接启停；区分启动、录制、关闭、合并、成功及保存失败，重复请求沿用同一会话。保留 goal_id 回执和会话恢复。
 - 验收服务握手、依赖拒绝、解锁保护、外部节点保护、旧订阅消失、录包重连恢复。通过后单独提交本阶段。
+
+### 阶段一实机手动验收
+
+使用同版 SDK、Bridge 和 Web。在 ROS 终端 source 新工作区，将示例编号 2 换成目标飞机。先核对 `rossrv show spikive_control_sdk/ManageLaunch` 有响应字段 `state`，`rosmsg show spikive_control_sdk/RecordResult` 有 `state` 和 `target`。
+
+1. 连接卡片，核对 Drone ID 与状态灯。后台空闲时并发启动两次，一次返回 `starting`，首次调用最终返回 `ready`；完成后再启动返回 `ready`。关闭时按相同方式验证 `stopping/stopped`。在实际停机前确认飞机已上锁。
+
+   ```bash
+   S=/drone_2_manage_launch
+   rosservice call "$S" "All" 1 &
+   rosservice call "$S" "All" 1
+   wait
+   rosservice call "$S" "All" 1
+
+   rosservice call "$S" "All" 2 &
+   rosservice call "$S" "All" 2
+   wait
+   rosservice call "$S" "All" 2
+   ```
+
+2. 整组已停时，单独启动有依赖的项，例如 `rosservice call "$S" Planner 1`。核对 `unready_dependencies`，再从 Web 启动整组。单独关闭 Planner 后核对其依赖仍在运行。
+3. 在一个终端监听 `rostopic echo /nav/map/record/result`。另一个终端运行以下命令，每次生成独立 Goal ID，同一轮使用同一文件名。第一次开始返回 `recording`；重复开始返回同一 `target`，录制期间刷新地面站仍应显示 Recording。将开始请求中的文件名改为其他值会收到 `conflict`。
+
+   ```bash
+   BAG=phase1_$(date +%Y%m%d_%H%M%S)
+   record_start() {
+     rostopic pub -1 /nav/map/record/goal spikive_control_sdk/RecordActionGoal \
+       "{goal_id: {id: 'start-$(date +%s%N)'}, goal: {cmd: 1, bag_name: '$BAG', topics: ['/mavros/state']}}"
+   }
+   record_stop() {
+     rostopic pub -1 /nav/map/record/goal spikive_control_sdk/RecordActionGoal \
+       "{goal_id: {id: 'stop-$(date +%s%N)'}, goal: {cmd: 2}}"
+   }
+   record_start
+   record_start
+   # 在地面站刷新并确认 Recording 后继续
+   record_stop
+   record_stop
+   ```
+
+4. 停止期间的重复请求可返回 `closing` 或 `merging`。保存后的重复请求应返回 `saved` 和同一绝对路径。在 SDK 主机上对该路径执行 `rosbag info`，核对只有一个最终 bag。再用地面站操作一次录制、保存和后端停止，检查反馈和卡片状态。
 
 ## 阶段二　飞行业务和里程计使用 SDK
 

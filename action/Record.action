@@ -7,6 +7,8 @@ string[] topics  # cmd=1: explicit topic override, or empty to use record/topics
 bool success
 uint8 error_code
 string message
+string state  # starting, recording, closing, merging, saved, idle, conflict, rejected, failed, unknown
+string target  # Absolute final bag path for this session, empty if no session applies.
 ---
 uint8 state  # 0 STARTING 1 RECORDING/CLOSING 2 MERGING 3 COMPLETED 4 FAILED
 uint32 completed_parts

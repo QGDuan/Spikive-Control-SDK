@@ -18,7 +18,7 @@ Responsibilities
 
 Topics
 ======
-- /drone_{id}_command_topic         (sub)  spikive_control_sdk/Command
+- /drone_{id}_manage_launch         (srv)  spikive_control_sdk/ManageLaunch
 - /drone_{id}_auto_manager_status   (pub)  spikive_control_sdk/AutoManager
 - /mavros/state                     (sub)  mavros_msgs/State
 
@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import logging
 import os
-import queue
 import signal
 import subprocess
 import sys
@@ -47,7 +46,7 @@ import rospkg
 import rospy
 import yaml
 
-from spikive_control_sdk.msg import AutoManager, Command
+from spikive_control_sdk.msg import AutoManager
 from spikive_control_sdk.srv import ManageLaunch, ManageLaunchRequest, ManageLaunchResponse
 
 try:
@@ -232,15 +231,14 @@ class NodeManager:
         self.log = _setup_logger(self.drone_id, self.log_root)
 
         # Topic names follow the existing /drone_{id}_<base> convention.
-        self.cmd_topic = f"/drone_{self.drone_id}_command_topic"
         self.status_topic = f"/drone_{self.drone_id}_auto_manager_status"
         # MAVROS state is internal to this aircraft computer and is not
         # drone-id namespaced. The frontend consumes only AutoManager.armed.
         self.mavros_state_topic = MAVROS_STATE_TOPIC
 
         self.log.info(
-            "spikive_manager booting drone_id=%s cmd=%s status=%s mavros_state=%s",
-            self.drone_id, self.cmd_topic, self.status_topic, self.mavros_state_topic,
+            "spikive_manager booting drone_id=%s status=%s mavros_state=%s",
+            self.drone_id, self.status_topic, self.mavros_state_topic,
         )
 
         # ---- config ---------------------------------------------------------
@@ -289,12 +287,8 @@ class NodeManager:
         self._running_nodes: Set[str] = set()
         self._running_nodes_lock = threading.Lock()
 
-        # Single-consumer command queue: ROS callback enqueues, worker thread executes.
-        # This prevents Popen + sleep loops from blocking the rospy callback queue.
-        self.cmd_queue: "queue.Queue[Optional[Command]]" = queue.Queue(maxsize=1)
-        self._last_command: Command = Command()
-
-        # Reserve the lifecycle slot before ACK so service calls cannot overtake queued commands.
+        self._admission_lock = threading.Lock()
+        self._active_operation = None
         self._operation_lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._refresh_lock = threading.Lock()
@@ -316,8 +310,6 @@ class NodeManager:
             raise SystemExit(4)
 
         # ---- threads --------------------------------------------------------
-        self._worker = threading.Thread(target=self._worker_loop, name="cmd_worker", daemon=True)
-        self._worker.start()
         self._health = threading.Thread(target=self._health_loop, name="health_loop", daemon=True)
         self._health.start()
         self._status_timer = rospy.Timer(
@@ -325,7 +317,6 @@ class NodeManager:
         )
         rospy.on_shutdown(self._shutdown_hook)
 
-        self._cmd_sub = rospy.Subscriber(self.cmd_topic, Command, self._on_command, queue_size=4)
         self._service = rospy.Service(f"/drone_{self.drone_id}_manage_launch", ManageLaunch, self._manage_launch)
 
         self.log.info(
@@ -384,28 +375,6 @@ class NodeManager:
 
     # ------------------------------------------------------------------ ROS callbacks
 
-    def _on_command(self, msg: Command) -> None:
-        # Admission is intentionally done in the ROS callback before queueing:
-        # stale lifecycle commands must not wait behind a long startup and then
-        # execute against a different backend state.
-        with self._lock:
-            self._last_command = msg
-        if not self._operation_lock.acquire(blocking=False):
-            self._set_error("REJECTED: Manager busy", msg.command_type)
-            return
-        queued = False
-        try:
-            reason = self._command_reject_reason((msg.command_type or "").strip())
-            if reason:
-                self._set_error(reason, msg.command_type)
-                return
-            self._publish_status_immediate()
-            self.cmd_queue.put_nowait(msg)
-            queued = True
-        finally:
-            if not queued:
-                self._operation_lock.release()
-
     def _on_mavros_state(self, msg) -> None:  # MavrosState (or None at type-check time)
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
         stamp_text = "unset"
@@ -450,80 +419,86 @@ class NodeManager:
             if first_state:
                 self._publish_status_immediate()
 
-    # ------------------------------------------------------------------ worker
-
-    def _worker_loop(self) -> None:
-        while True:
-            msg = self.cmd_queue.get()
-            if msg is None:
-                return
-            try:
-                self._handle_command(msg)
-            except Exception as e:  # pylint: disable=broad-except
-                self.log.exception("Command handler crashed: %s", e)
-                self._set_error(f"Internal error: {e!r}", msg.command_type)
-            finally:
-                self._operation_lock.release()
-
-    def _command_reject_reason(self, ctype: str) -> Optional[str]:
-        if ctype not in ("start_backend", "stop_backend"):
-            return f"Unknown command_type: {ctype!r}"
-
-        if ctype == "start_backend" and self.is_active:
-            return "REJECTED: already running"
-        if ctype == "stop_backend" and not self.is_active and not any(
-            p.has_group() for p in self.processes.values()
-        ):
-            return "REJECTED: no owned launch to stop"
-        return self._interlock(ctype)
-
-    def _interlock(self, operation: str) -> Optional[str]:
+    def _interlock(self, operation: str, already_stopped: bool = False) -> Optional[str]:
         if self._stop_evt.is_set():
             return "Manager is shutting down"
         with self._lock:
             fresh = self._is_mavros_state_fresh()
             if fresh and self.armed:
                 return f"REJECTED: drone armed, aborting {operation}"
-            if not fresh and operation in ("stop_backend", "stop"):
+            if not fresh and operation == "stop" and not already_stopped:
                 return f"REJECTED: MAVROS state missing or stale, aborting {operation}"
         return None
 
     def _manage_launch(self, req):
         name = req.launch_name
         if name != "All" and name not in self.launches:
-            return ManageLaunchResponse(False, f"Unknown launch: {name}", [])
+            return ManageLaunchResponse(False, f"Unknown launch: {name}", [], "rejected")
         if req.operation not in (ManageLaunchRequest.START, ManageLaunchRequest.STOP):
-            return ManageLaunchResponse(False, f"Unknown operation: {req.operation}", [])
-        if not self._operation_lock.acquire(blocking=False):
-            return ManageLaunchResponse(False, "Manager busy", [])
+            return ManageLaunchResponse(False, f"Unknown operation: {req.operation}", [], "rejected")
         starting = req.operation == ManageLaunchRequest.START
+        target = "Backend" if name == "All" else name
+        final = "ready" if starting else "stopped"
+        completed = ManageLaunchResponse(True, f"{target} {final}", [], final)
+        with self._admission_lock:
+            if self._stop_evt.is_set():
+                return ManageLaunchResponse(False, "Manager is shutting down", [], "rejected")
+            if self._active_operation is not None:
+                if self._active_operation == (name, req.operation):
+                    phase = "starting" if starting else "stopping"
+                    return ManageLaunchResponse(True, f"{target} is {phase}", [], phase)
+                active_name, operation = self._active_operation
+                phase = "starting" if operation == ManageLaunchRequest.START else "stopping"
+                return ManageLaunchResponse(False, f"Manager busy: {active_name} is {phase}", [], "conflict")
+            with self._refresh_lock:
+                response = self._precheck(name, starting, completed)
+            if response is not None:
+                return response
+            if not self._operation_lock.acquire(blocking=False):
+                return ManageLaunchResponse(False, "Manager is shutting down", [], "rejected")
+            self._active_operation = (name, req.operation)
         try:
-            if not self._refresh_running_nodes():
-                return ManageLaunchResponse(False, "Cannot query ROS node registry", [])
             if name == "All":
-                command = "start_backend" if starting else "stop_backend"
-                error = self._command_reject_reason(command)
-                if not error:
-                    error = self._start_backend() if starting else self._stop_backend()
-                return ManageLaunchResponse(not error, error or ("Backend ready" if starting else "Backend stopped"), [])
-            reason = self._interlock("start" if starting else "stop")
-            if reason:
-                return ManageLaunchResponse(False, reason, [])
-            if starting:
-                missing = [dep for dep in self.launches[name]["depends_on"]
-                           if self._check_subsystem(dep) != ST_READY]
-                if missing:
-                    return ManageLaunchResponse(False, "Dependencies not ready", missing)
-            self._set_transition(starting)
-            error = self._operate_launch(name, starting)
-            error = self._finish_transition(error)
-            return ManageLaunchResponse(not error, error or f"{name} {'ready' if starting else 'stopped'}", [])
+                error = self._start_backend() if starting else self._stop_backend()
+            else:
+                self._set_transition(starting)
+                error = self._finish_transition(self._operate_launch(name, starting))
+            return ManageLaunchResponse(False, error, [], "failed") if error else completed
         except Exception as exc:
             error = f"Cannot manage '{name}': {exc}"
             self._finish_transition(error)
-            return ManageLaunchResponse(False, error, [])
+            return ManageLaunchResponse(False, error, [], "failed")
         finally:
-            self._operation_lock.release()
+            with self._admission_lock:
+                self._active_operation = None
+                self._operation_lock.release()
+
+    def _precheck(self, name, starting, completed):
+        # Admission reads one registry snapshot across all members and dependencies.
+        if not self._read_registry():
+            return ManageLaunchResponse(False, "Cannot query ROS node registry", [], "unknown")
+        names = self.launch_order if name == "All" else [name]
+        stopped = all(self._check_subsystem(n) == ST_NOT_RUNNING and
+                      not self.processes[n].has_group() for n in names)
+        reason = self._interlock("start" if starting else "stop", already_stopped=stopped)
+        if reason:
+            return ManageLaunchResponse(False, reason, [], "rejected")
+        if not starting and stopped:
+            return completed
+        if starting and name != "All":
+            missing = [dep for dep in self.launches[name]["depends_on"]
+                       if self._check_subsystem(dep) != ST_READY]
+            if missing:
+                return ManageLaunchResponse(False, "Dependencies not ready", missing, "rejected")
+        if starting:
+            for n in names:
+                if self._check_subsystem(n) != ST_NOT_RUNNING and not self.processes[n].has_group():
+                    return ManageLaunchResponse(False, f"'{n}' has external nodes; Manager does not own them",
+                                                [], "rejected")
+        if starting and all(self.processes[n].is_alive() and self._check_subsystem(n) == ST_READY
+                            for n in names):
+            return completed
+        return None
 
     def _set_transition(self, starting):
         with self._lock:
@@ -568,28 +543,12 @@ class NodeManager:
             while True:
                 if not self._refresh_running_nodes():
                     return "Cannot query ROS node registry"
-                if self._check_subsystem(name) == ST_NOT_RUNNING:
+                if self._check_subsystem(name) == ST_NOT_RUNNING and not process.has_group():
                     return None
                 if time.monotonic() >= deadline:
-                    return f"'{name}' still has registered nodes after stopping"
+                    return f"'{name}' still has registered nodes or a process group after stopping"
                 time.sleep(0.2)
         return None
-
-    def _handle_command(self, msg: Command) -> None:
-        ctype = (msg.command_type or "").strip()
-
-        # Keep a second guard here because state may change after admission.
-        reject_reason = self._command_reject_reason(ctype)
-        if reject_reason is not None:
-            self._set_error(reject_reason, ctype)
-            return
-
-        if ctype == "start_backend":
-            self._start_backend()
-        elif ctype == "stop_backend":
-            self._stop_backend()
-        else:
-            self._set_error(f"Unknown command_type: {ctype!r}", ctype)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -601,6 +560,11 @@ class NodeManager:
             for name in self.launch_order:
                 if not self._refresh_running_nodes():
                     error = "Cannot query ROS node registry"
+                    break
+                missing = [dep for dep in self.launches[name]["depends_on"]
+                           if self._check_subsystem(dep) != ST_READY]
+                if missing:
+                    error = f"Dependencies not ready for {name}: {missing}"
                     break
                 error = self._interlock("start_backend") or self._operate_launch(name, True)
                 if error:
@@ -749,7 +713,6 @@ class NodeManager:
         m.slam_status = self._check_subsystem("LIO") if "LIO" in self.launches else 0
         m.planner_status = self._check_subsystem("Planner") if "Planner" in self.launches else 0
         m.ctrl_status = self._check_subsystem("Ctrl") if "Ctrl" in self.launches else 0
-        m.command = self._last_command
         return m
 
     def _publish_status(self, _evt) -> None:
@@ -801,9 +764,9 @@ class NodeManager:
 
     def _shutdown_hook(self) -> None:
         self.log.info("ROS shutdown received; tearing down children")
-        self._stop_evt.set()
+        with self._admission_lock:
+            self._stop_evt.set()
         with self._operation_lock:
-            self.cmd_queue.put_nowait(None)
             self._cleanup_children()
 
     def _cleanup_children(self):

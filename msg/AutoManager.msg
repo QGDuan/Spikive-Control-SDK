@@ -24,5 +24,3 @@ uint8 lidar_driver_status
 uint8 slam_status
 uint8 planner_status
 uint8 ctrl_status
-
-Command command        # 命令消息，最近一次接收到的命令

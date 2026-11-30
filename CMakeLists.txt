@@ -10,7 +10,7 @@ find_package(Threads REQUIRED)
 
 add_action_files(FILES takeoff.action land.action goto.action return_home.action relocalize.action Record.action PostProcess.action)
 add_service_files(FILES LoadMap.srv EmergencyCmd.srv ManageLaunch.srv)
-add_message_files(FILES LocalizationStatus.msg FlightState.msg Command.msg AutoManager.msg)
+add_message_files(FILES LocalizationStatus.msg FlightState.msg AutoManager.msg)
 generate_messages(DEPENDENCIES actionlib_msgs std_msgs geometry_msgs)
 catkin_package(INCLUDE_DIRS include
   LIBRARIES ${PROJECT_NAME} spikive_localization_sdk spikive_record_io spikive_post_process_io

@@ -68,10 +68,14 @@ rosbag info /home/colman/data/record_test.bag
 | 开始成功 | `feedback.state=1`；`result.success=true,error_code=0`，文件已打开，录制继续 |
 | 停止成功 | `feedback.state=3`；`result.success=true,error_code=0`，最终 bag 已关闭并保存，message 给出路径 |
 | 反馈 | 等待打开为 0，录制或关闭为 1，合并为 2，完成为 3，失败为 4。合并时发布 `completed_parts` 和 `total_parts` |
-| 参数错误 / 重复开始 | `error_code=19` / `21`，未提供请求或配置话题时返回 19 |
-| 无任务可停 / ROS 时间无效 | `error_code=12` |
+| 同一会话重复开始 | 按实际目录、文件名和话题集合判断。相同参数返回 `state=starting/recording` 和同一 `target`，不同参数返回 `state=conflict,error_code=21` |
+| 重复结束 | `state=closing/merging` 表示仍在处理，`saved` 返回同一文件，`failed` 返回同一保存错误。节点首次启动且尚无会话时返回 `idle` |
+| 参数错误 | `state=rejected,error_code=19` |
+| ROS 时间无效 | `error_code=12` |
 | 超时 / 取消 | `error_code=2` / `3`；只结束命令跟踪，仍需 cmd=2 停止；已请求的停止继续 |
 | 进程或文件错误 | `error_code=99`；保留暂存文件路径，日志记录原因 |
+
+本表的字符串 `state` 属于 Action result。`success=true` 表示本次请求已得到处理，只有 `state=saved` 确认文件保存。结果缓存属于当前 SDK 进程，重启后从 idle 开始。Action feedback 与会话主题继续使用数字状态。
 
 开始成功只确认录制已打开，不代表所有话题已经收到数据；核对数据以 bag 内容为准。开始 Action 已结束后，进程异常不会追改旧 result；SDK 日志报告错误，之后的 cmd=2 返回错误原因。
 

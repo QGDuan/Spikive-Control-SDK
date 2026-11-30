@@ -7,3 +7,4 @@ uint8 operation
 bool success
 string message
 string[] unready_dependencies
+string state  # starting, ready, stopping, stopped, conflict, rejected, failed, unknown

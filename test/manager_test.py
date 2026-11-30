@@ -10,12 +10,13 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+import rosgraph
 import rosnode
 import rospy
 import rostest
 import yaml
 from mavros_msgs.msg import State
-from spikive_control_sdk.msg import AutoManager, Command
+from spikive_control_sdk.msg import AutoManager
 from spikive_control_sdk.srv import ManageLaunch, ManageLaunchRequest
 
 START = ManageLaunchRequest.START
@@ -56,9 +57,7 @@ class ManagerLifecycle(unittest.TestCase):
         self.addCleanup(self.stop_process, self.manager)
         self.service = PREFIX + "manage_launch"
         rospy.wait_for_service(self.service, timeout=15)
-        self.cmd = rospy.Publisher(PREFIX + "command_topic", Command, queue_size=2)
         self.state = rospy.Publisher("/mavros/state", State, queue_size=1, latch=True)
-        self.addCleanup(self.cmd.unregister)
         self.addCleanup(self.state.unregister)
 
     @staticmethod
@@ -67,11 +66,11 @@ class ManagerLifecycle(unittest.TestCase):
             proc.send_signal(signal.SIGINT)
             proc.wait(timeout=20)
 
-    def probe(self):
-        proc = subprocess.Popen(["python3", "-c", "import rospy; rospy.init_node('readiness_probe'); rospy.spin()"])
+    def probe(self, node='readiness_probe'):
+        proc = subprocess.Popen(["python3", "-c", f"import rospy; rospy.init_node({node!r}); rospy.spin()"])
         self._probe_process = proc
         self.addCleanup(self.stop_process, proc)
-        self.wait_until(lambda: "/readiness_probe" in rosnode.get_node_names())
+        self.wait_until(lambda: "/" + node in rosnode.get_node_names())
 
     def call(self, name, operation):
         return rospy.ServiceProxy(self.service, ManageLaunch)(name, operation)
@@ -79,6 +78,7 @@ class ManagerLifecycle(unittest.TestCase):
     def assert_call(self, name, operation):
         result = self.call(name, operation)
         self.assertTrue(result.success, result.message)
+        self.assertEqual(result.state, "ready" if operation == START else "stopped")
 
     def wait_until(self, condition, timeout=25):
         deadline = time.monotonic() + timeout
@@ -99,15 +99,6 @@ class ManagerLifecycle(unittest.TestCase):
         os.kill(pid, 0)
         return pid
 
-    def bulk(self, command, mode):
-        request = Command(command_type=command, extra_data=command + str(time.monotonic()))
-        self.wait_until(lambda: self.cmd.get_num_connections() > 0)
-        self.cmd.publish(request)
-        def done():
-            status = self.status()
-            return status.command.extra_data == request.extra_data and status.mode == mode
-        self.wait_until(done)
-
     def test_dependencies_and_mixed_operations(self):
         self.keep_disarmed()
         # No member, then one of two members, of LIO is present.
@@ -124,7 +115,8 @@ class ManagerLifecycle(unittest.TestCase):
         with ThreadPoolExecutor(1) as executor:
             pending = executor.submit(self.call, "Planner", START)
             self.wait_until(lambda: (self.root / "planner").exists())
-            self.assertIn("busy", self.call("LIO", STOP).message)
+            self.assertEqual(self.call("Planner", START).state, "starting")
+            self.assertEqual(self.call("LIO", STOP).state, "conflict")
             self.assertTrue(pending.result(timeout=15).success)
         self.assert_call("Planner", START)
         planner_pid = self.pid("Planner")
@@ -136,29 +128,43 @@ class ManagerLifecycle(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(planner_pid, 0)
         self.assert_call("Planner", STOP)
-        self.bulk("start_backend", "ready")
+        self.assert_call("All", START)
         self.assertEqual(self.pid("WaypointRecorder"), waypoint_pid)
         planner_pid = self.pid("Planner")
         self.assert_call("LIO", STOP)
         self.assertEqual(self.pid("Planner"), planner_pid)
         self.assertEqual(self.pid("WaypointRecorder"), waypoint_pid)
         self.assertEqual(self.status().mode, "partial")
-        self.bulk("stop_backend", "idle")
+        self.assert_call("All", STOP)
         self.assertFalse(set(rosnode.get_node_names()) & {"/fixture_" + n.lower() for n in self.names})
 
     def test_all_service(self):
+        _, subscriptions, _ = rosgraph.Master(rospy.get_name()).getSystemState()
+        self.assertNotIn(PREFIX + "command_topic", dict(subscriptions))
         self.keep_disarmed()
-        self.assert_call("All", START)
-        self.assertEqual(self.status().mode, "ready")
-        self.assertFalse(self.call("All", START).success)
+        with ThreadPoolExecutor(1) as executor:
+            pending = executor.submit(self.call, "All", START)
+            self.wait_until(lambda: self.status().starting)
+            self.assertEqual(self.call("All", START).state, "starting")
+            self.assertEqual(self.call("All", STOP).state, "conflict")
+            self.assertEqual(pending.result(timeout=30).state, "ready")
+            pids = [self.pid(n) for n in self.names]
+            self.assert_call("All", START)
+            self.assertEqual([self.pid(n) for n in self.names], pids)
+            pending = executor.submit(self.call, "All", STOP)
+            self.wait_until(lambda: self.status().stopping)
+            self.assertEqual(self.call("All", STOP).state, "stopping")
+            self.assertEqual(pending.result(timeout=30).state, "stopped")
         self.assert_call("All", STOP)
         self.assertEqual(self.status().mode, "idle")
-        self.assertFalse(self.call("All", STOP).success)
+        self.assert_call("LIO", START)
+        self.assertNotEqual(self.pid("LIO"), pids[0])
+        self.assert_call("LIO", STOP)
 
     def test_interlock_and_timeout(self):
         self.assertFalse(self.call("unknown", START).success)
         self.assertFalse(self.call("LIO", 99).success)
-        self.assertIn("stale", self.call("Planner", STOP).message)
+        self.assert_call("Planner", STOP)
         result = self.call("All", START)
         self.assertIn("not READY", result.message)
         self.assertNotIn("/fixture_lio", rosnode.get_node_names())
@@ -167,7 +173,9 @@ class ManagerLifecycle(unittest.TestCase):
         for operation in (START, STOP):
             self.assertIn("armed", self.call("LIO", operation).message)
         time.sleep(3.1)
-        self.assertIn("stale", self.call("Planner", STOP).message)
+        self.assert_call("Planner", STOP)
+        self.probe("missing_node")
+        self.assertIn("stale", self.call("LIO", STOP).message)
 
 
 if __name__ == "__main__":
