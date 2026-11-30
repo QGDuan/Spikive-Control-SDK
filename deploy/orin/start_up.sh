@@ -20,7 +20,7 @@ launch_tab "Spikive Control SDK" roslaunch spikive_control_sdk spikive_control_s
     drone_id:=2 enable_manager:=true "manager_config:=$manager_config"
 
 # Let the SDK's roslaunch establish its ROS master before starting the Bridge.
-if ! python3 -c 'import rospy; rospy.wait_for_service("/drone_2_manage_launch", timeout=20)' ; then
+if ! timeout 20s bash -c 'until rosservice uri /drone_2_manage_launch >/dev/null 2>&1; do sleep 0.25; done'; then
     printf 'Spikive startup: Manager service is not ready yet. Starting Bridge for diagnostics.\n' >&2
 fi
 launch_tab "Foxglove Bridge" roslaunch foxglove_bridge foxglove_bridge.launch _drone_id:=2
