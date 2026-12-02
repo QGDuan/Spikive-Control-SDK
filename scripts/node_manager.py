@@ -318,7 +318,9 @@ class NodeManager:
         # ---- ROS I/O --------------------------------------------------------
         self._status_pub = rospy.Publisher(self.status_topic, AutoManager, queue_size=10)
 
-        if _MAVROS_AVAILABLE:
+        if self.device_type == "handheld":
+            self.log.info("Handheld mapping profile: lifecycle operations use no flight controller")
+        elif _MAVROS_AVAILABLE:
             self._mavros_state_sub = rospy.Subscriber(
                 self.mavros_state_topic, MavrosState, self._on_mavros_state, queue_size=4,
             )
@@ -351,6 +353,9 @@ class NodeManager:
             raise SystemExit(3)
         with open(path, "r") as f:
             data = yaml.safe_load(f) or {}
+        self.device_type = data.get("device_type", "aircraft")
+        if self.device_type not in ("aircraft", "handheld"):
+            raise ValueError("device_type must be aircraft or handheld")
         launches = data.get("launches", {}) or {}
         if not launches:
             self.log.error("Config has no 'launches' section: %s", path)
@@ -442,6 +447,8 @@ class NodeManager:
     def _interlock(self, operation: str, already_stopped: bool = False) -> Optional[str]:
         if self._stop_evt.is_set():
             return "Manager is shutting down"
+        if self.device_type == "handheld":
+            return None
         with self._lock:
             fresh = self._is_mavros_state_fresh()
             if fresh and self.armed:

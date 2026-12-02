@@ -1,3 +1,4 @@
+device_type: handheld
 launches:
   Lidar_Driver:
     group: drivers
