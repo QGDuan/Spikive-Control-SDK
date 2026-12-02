@@ -190,6 +190,8 @@ class ManagedProcess:
         if self._popen is None:
             return
         pgid = self._popen.pid  # start_new_session makes the child's PID its PGID.
+        if self._log_fd is not None:
+            self._log_fd.write(f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} stopping =====\n".encode())
         for sig, timeout in ((signal.SIGINT, grace_sec), (signal.SIGKILL, 2.0)):
             if not self.has_group():
                 break
@@ -257,7 +259,14 @@ class NodeManager:
         )
         self.launches: Dict[str, dict] = self._load_config(config_path)
         # Topological order of launch names (raises if a cycle is detected).
-        self.launch_order: List[str] = self._topo_sort(self.launches)
+        boot_drivers = rospy.get_param("~boot_drivers", [])
+        if not isinstance(boot_drivers, list) or any(
+                name not in self.launches or not self.launches[name]["nodes"] for name in boot_drivers):
+            raise ValueError("boot_drivers must list configured launches with observable ROS nodes")
+        self.boot_drivers = set(boot_drivers)
+        self.launch_order = [name for name in self._topo_sort(self.launches)
+                             if name not in self.boot_drivers]
+        self.log.info("Drivers managed at desktop startup: %s", sorted(self.boot_drivers))
         self.log.info("Launch order: %s", " -> ".join(self.launch_order))
 
         # ---- process registry ----------------------------------------------
@@ -269,6 +278,8 @@ class NodeManager:
             )
             cmd = cfg["launch_cmd"].replace("${DRONE_ID}", self.drone_id)
             cfg["nodes"] = [n.replace("${DRONE_ID}", self.drone_id) for n in cfg.get("nodes", [])]
+            if name in self.boot_drivers:
+                continue
             self.processes[name] = ManagedProcess(
                 name=name, cmd=cmd, log_path=log_path, logger=self.log,
             )
@@ -445,6 +456,8 @@ class NodeManager:
             return ManageLaunchResponse(False, f"Unknown launch: {name}", [], "rejected")
         if req.operation not in (ManageLaunchRequest.START, ManageLaunchRequest.STOP):
             return ManageLaunchResponse(False, f"Unknown operation: {req.operation}", [], "rejected")
+        if name in self.boot_drivers:
+            return ManageLaunchResponse(False, f"'{name}' is managed by start_up.sh", [], "rejected")
         starting = req.operation == ManageLaunchRequest.START
         target = "Backend" if name == "All" else name
         final = "ready" if starting else "stopped"
@@ -649,6 +662,9 @@ class NodeManager:
                 remaining()  # A child can exit or the deadline can pass during the query.
                 if ready and confirming:
                     self.log.info("'%s' READY", name)
+                    process._log_fd.write(
+                        f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} READY =====\n".encode()
+                    )
                     return None
                 confirming = ready
                 if ready:

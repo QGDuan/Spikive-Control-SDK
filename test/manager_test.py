@@ -50,7 +50,13 @@ class ManagerLifecycle(unittest.TestCase):
             launches["LIO"]["nodes"].append("/readiness_probe")
         launches["Planner"]["ready_delay"] = 1.0
         config = self.root / "profile.yaml"
+        boot_drivers = []
+        if self._testMethodName == "test_boot_driver":
+            boot_drivers = ["Lidar_Driver"]
+            launches["Lidar_Driver"] = dict(nodes=["/fixture_lidar"], launch_cmd="exit 1")
+            launches["LIO"]["depends_on"] = boot_drivers
         config.write_text(yaml.safe_dump({"launches": launches}))
+        rospy.set_param("/node_manager/boot_drivers", boot_drivers)
         self.manager = subprocess.Popen(["rosrun", "spikive_control_sdk", "node_manager.py",
                                          "_drone_id:=23", "_config_path:=" + str(config),
                                          "_log_root:=" + str(self.root)])
@@ -160,6 +166,20 @@ class ManagerLifecycle(unittest.TestCase):
         self.assert_call("LIO", START)
         self.assertNotEqual(self.pid("LIO"), pids[0])
         self.assert_call("LIO", STOP)
+
+    def test_boot_driver(self):
+        self.keep_disarmed()
+        self.assertEqual(list(self.call("LIO", START).unready_dependencies), ["Lidar_Driver"])
+        self.probe("fixture_lidar")
+        self.wait_until(lambda: self.status().lidar_driver_status == 2)
+        self.assertEqual(self.status().mode, "idle")
+        for operation in (START, STOP):
+            self.assertIn("start_up.sh", self.call("Lidar_Driver", operation).message)
+        self.assert_call("All", START)
+        self.assert_call("All", STOP)
+        self.assertIsNone(self._probe_process.poll())
+        self.assertEqual(self.status().lidar_driver_status, 2)
+        self.assertEqual(self.status().mode, "idle")
 
     def test_interlock_and_timeout(self):
         self.assertFalse(self.call("unknown", START).success)
