@@ -82,6 +82,7 @@ public:
     server_->start();
     output_directory_pub_ = nh.advertise<std_msgs::String>(action + "/output_directory", 1, true);
     session_feedback_pub_ = nh.advertise<RecordFeedback>(action + "/session_feedback", 1, true);
+    session_goal_id_pub_ = nh.advertise<std_msgs::String>(action + "/session_goal_id", 1, true);
     std_msgs::String directory;
     directory.data = output_directory_;
     output_directory_pub_.publish(directory);
@@ -235,11 +236,23 @@ private:
       try { startWorker(topics); }
       catch (const std::exception& e) { reject(h, ERR_INTERNAL, e.what()); return; }
       session_topics_ = std::move(topics);
+      session_goal_id_ = h.getGoalID().id;
     }
     else
     {
       if (!req->topics.empty() || !req->bag_path.empty() || !req->bag_name.empty())
       { reject(h, ERR_PARAM_INVALID, "cmd=2 uses the current session; leave topics/bag_path/bag_name empty"); return; }
+      // A delayed UI stop must still refer to the active session on this page.
+      // Other ROS action clients retain the original cmd=2 interface.
+      const auto stop_id = h.getGoalID().id;
+      for (const std::string mode : {"handheld", "flight"})
+      {
+        if (stop_id.find("record-stop-" + mode + "-") != 0) continue;
+        const auto separator = stop_id.find(':');
+        if (separator == std::string::npos || session_goal_id_.find("record-start-" + mode + "-") != 0 ||
+            stop_id.substr(separator + 1) != session_goal_id_)
+        { reject(h, ERR_BUSY, "Requested recording session is no longer owned by this page"); return; }
+      }
       if (merge_.valid() || (pid_ > 0 && stopping_))
       {
         const std::string phase = merge_.valid() ? "merging" : "closing";
@@ -340,6 +353,7 @@ private:
   void finishSave()
   {
     last_target_ = destination_;
+    session_goal_id_.clear();
     publishSessionFeedback();
     if (!last_error_.empty()) ROS_ERROR_STREAM(last_error_);
     expire();
@@ -373,6 +387,9 @@ private:
         feedback.completed_parts != last_session_feedback_.completed_parts ||
         feedback.total_parts != last_session_feedback_.total_parts)
     {
+      std_msgs::String owner;
+      owner.data = session_goal_id_;
+      session_goal_id_pub_.publish(owner);
       session_feedback_pub_.publish(feedback);
       last_session_feedback_ = feedback;
     }
@@ -425,6 +442,8 @@ private:
   std::string output_directory_, last_target_;
   ros::Publisher output_directory_pub_;
   ros::Publisher session_feedback_pub_;
+  ros::Publisher session_goal_id_pub_;
+  std::string session_goal_id_;
   RecordFeedback last_session_feedback_;
   ros::WallTimer output_directory_timer_;
   std::string destination_, staging_, recording_prefix_, first_part_, last_error_;
