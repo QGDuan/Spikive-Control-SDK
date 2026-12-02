@@ -40,7 +40,7 @@ import sys
 import threading
 import time
 from collections import deque
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import rospkg
 import rospy
@@ -61,6 +61,8 @@ except ImportError:  # mavros_msgs may not be installed at build time
 
 STATUS_PUBLISH_HZ = 1.0
 ROSNODE_LIST_INTERVAL = 1.0          # seconds between rosnode list polls during readiness wait
+REGISTRY_QUERY_TIMEOUT = 3.0
+STARTUP_CHECK_INTERVAL = 0.1        # poll for child exit or shutdown during blocking operations
 HEALTH_POLL_INTERVAL = 2.0           # background health update period
 GRACE_SHUTDOWN_SEC = 5.0             # SIGINT -> SIGKILL grace period for child groups
 INTER_LAUNCH_DELAY_SEC = 0.5         # small breathing room between sequential launches
@@ -144,6 +146,9 @@ class ManagedProcess:
         self._log_fd = None
         self.started_at: Optional[float] = None
 
+    def exit_code(self) -> Optional[int]:
+        return self._popen.poll() if self._popen is not None else None
+
     def is_alive(self) -> bool:
         child = self._popen
         return child is not None and child.poll() is None
@@ -215,6 +220,10 @@ class ManagedProcess:
 
 
 # ----- NodeManager -----------------------------------------------------------
+
+
+class StartupStopped(Exception):
+    """An active startup must be cleaned up."""
 
 
 class NodeManager:
@@ -475,7 +484,8 @@ class NodeManager:
 
     def _precheck(self, name, starting, completed):
         # Admission reads one registry snapshot across all members and dependencies.
-        if not self._read_registry():
+        snapshot, _ = self._read_registry()
+        if snapshot is None:
             return ManageLaunchResponse(False, "Cannot query ROS node registry", [], "unknown")
         names = self.launch_order if name == "All" else [name]
         stopped = all(self._check_subsystem(n) == ST_NOT_RUNNING and
@@ -598,30 +608,58 @@ class NodeManager:
         process.start()
         timeout = float(config["start_timeout"])
         deadline = time.monotonic() + timeout
-        while not self._stop_evt.is_set():
-            if not process.is_alive():
-                error = f"'{name}' exited during startup"
-                break
-            if self._refresh_running_nodes() and self._check_subsystem(name) == ST_READY:
-                delay = float(config["ready_delay"])
-                if self._stop_evt.wait(delay):
-                    error = "Manager is shutting down"
-                    break
-                if process.is_alive() and self._refresh_running_nodes() and self._check_subsystem(name) == ST_READY:
+        required = set(config["nodes"])
+        confirming = False
+        observation = "waiting for the first node registry snapshot"
+        last_missing = []
+
+        def remaining() -> float:
+            if self._stop_evt.is_set():
+                raise StartupStopped("Manager is shutting down")
+            code = process.exit_code()
+            if code is not None:
+                raise StartupStopped(f"'{name}' exited during startup (exit code {code})")
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                detail = observation
+                if last_missing and observation != f"missing={last_missing}":
+                    detail += f", last observed missing={last_missing}"
+                raise StartupStopped(f"'{name}' not READY after {timeout:.1f}s ({detail})")
+            return budget
+
+        try:
+            while True:
+                while not self._refresh_lock.acquire(timeout=min(remaining(), STARTUP_CHECK_INTERVAL)):
+                    pass
+                try:
+                    snapshot, reason = self._read_registry(remaining=remaining)
+                finally:
+                    self._refresh_lock.release()
+
+                delay = ROSNODE_LIST_INTERVAL
+                if snapshot is not None:
+                    last_missing = sorted(required - snapshot)
+                    ready = not last_missing
+                    reason = "awaiting second confirmation" if ready else f"missing={last_missing}"
+                else:
+                    ready = False
+                if not ready and reason != observation:
+                    self.log.info("'%s' startup: %s", name, reason)
+                observation = reason
+                remaining()  # A child can exit or the deadline can pass during the query.
+                if ready and confirming:
                     self.log.info("'%s' READY", name)
                     return None
-                error = f"'{name}' lost readiness during startup"
-                break
-            if time.monotonic() >= deadline:
-                with self._running_nodes_lock:
-                    missing = sorted(set(config["nodes"]) - self._running_nodes)
-                error = f"'{name}' not READY after {timeout:.1f}s (missing={missing})"
-                break
-            self._stop_evt.wait(ROSNODE_LIST_INTERVAL)
-        else:
-            error = "Manager is shutting down"
-        process.stop()
-        return error
+                confirming = ready
+                if ready:
+                    delay = float(config["ready_delay"])
+                wake = time.monotonic() + delay
+                while time.monotonic() < wake:
+                    self._stop_evt.wait(min(remaining(), STARTUP_CHECK_INTERVAL,
+                                            max(0.0, wake - time.monotonic())))
+        except StartupStopped as exc:
+            process.stop()
+            return str(exc)
 
     # ------------------------------------------------------------------ health
 
@@ -638,21 +676,50 @@ class NodeManager:
 
     def _refresh_running_nodes(self) -> bool:
         with self._refresh_lock:
-            return self._read_registry()
+            snapshot, _ = self._read_registry()
+            return snapshot is not None
 
-    def _read_registry(self) -> bool:
-        known = True
+    def _read_registry(
+        self, remaining: Optional[Callable[[], float]] = None,
+    ) -> Tuple[Optional[Set[str]], str]:
+        """Return this query's node set or a failure reason. Caller holds _refresh_lock."""
+        timeout = REGISTRY_QUERY_TIMEOUT
+        if remaining is not None:
+            timeout = min(timeout, remaining())
+        started = time.monotonic()
+        expires = started + timeout
+        running = None
+        reason = ""
         try:
-            out = subprocess.check_output(
-                ["rosnode", "list"], stderr=subprocess.DEVNULL, timeout=3.0,
-            ).decode("utf-8", errors="replace")
-            running = set(line.strip() for line in out.splitlines() if line.strip())
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
-            known = False
-            running = set()
+            with subprocess.Popen(["rosnode", "list"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as query:
+                try:
+                    while True:
+                        wait = expires - time.monotonic()
+                        if wait <= 0:
+                            reason = f"rosnode list timed out after {time.monotonic() - started:.3f}s"
+                            break
+                        if remaining is not None:
+                            wait = min(wait, remaining(), STARTUP_CHECK_INTERVAL)
+                        try:
+                            out, err = query.communicate(timeout=wait)
+                        except subprocess.TimeoutExpired:
+                            continue
+                        if query.returncode:
+                            detail = err.decode("utf-8", errors="replace").strip()[:300]
+                            reason = f"rosnode list exited {query.returncode}: {detail}"
+                        else:
+                            running = set(out.decode("utf-8", errors="replace").split())
+                        break
+                finally:
+                    if query.poll() is None:
+                        query.kill()
+                        query.communicate()
+        except OSError as exc:
+            reason = f"cannot run rosnode list: {exc}"
         with self._running_nodes_lock:
-            self._running_nodes = running
-        return known
+            self._running_nodes = running if running is not None else set()
+        return running, reason
 
     def _recover_state(self) -> None:
         """If manager itself was restarted while children are still running,
