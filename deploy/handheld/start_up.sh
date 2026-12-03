@@ -9,9 +9,8 @@ esac
 source /opt/ros/noetic/setup.bash
 source "$HOME/driver_ws/devel/setup.bash" --extend
 source "$HOME/driver_ws/livox_devel/setup.bash" --extend
-source "$HOME/spikive_peripherals/devel/setup.bash" --extend
 source "$HOME/Spikive-v1.8.0-20261202/SDK/devel/setup.bash" --extend
-camera_prefix="$HOME/spikive_peripherals/usb_cam_root/opt/ros/noetic"
+camera_prefix="$HOME/driver_ws/usb_cam_root/opt/ros/noetic"
 export CMAKE_PREFIX_PATH="$camera_prefix:$CMAKE_PREFIX_PATH"
 export ROS_PACKAGE_PATH="$camera_prefix/share:$ROS_PACKAGE_PATH"
 export LD_LIBRARY_PATH="$camera_prefix/lib:$LD_LIBRARY_PATH"
