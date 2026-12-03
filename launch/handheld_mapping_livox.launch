@@ -1,0 +1,9 @@
+<launch>
+  <arg name="drone_id"/>
+  <include file="$(find lsdc_slam)/launch/mapping_livox.launch">
+    <arg name="drone_id" value="$(arg drone_id)"/>
+  </include>
+  <node pkg="spikive_control_sdk" type="handheld_view_tf.py" name="handheld_view_tf" required="true">
+    <param name="drone_id" value="$(arg drone_id)"/>
+  </node>
+</launch>

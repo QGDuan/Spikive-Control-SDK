@@ -9,8 +9,8 @@ launches:
   LIO:
     group: algo
     depends_on: ["Lidar_Driver"]
-    nodes: ["/laserMapping", "/slam_to_uav_transform"]
-    launch_cmd: "roslaunch --screen --disable-title lsdc_slam mapping_livox.launch"
+    nodes: ["/laserMapping", "/slam_to_uav_transform", "/handheld_view_tf"]
+    launch_cmd: "roslaunch --screen --disable-title spikive_control_sdk handheld_mapping_livox.launch drone_id:=${DRONE_ID}"
     start_timeout: 15.0
 
   WaypointRecorder:
