@@ -1,61 +1,86 @@
 #!/bin/bash
+# Handheld systemd edition of the v1.8.0 MID360 deployment launcher.
 set -eo pipefail
+drone_id=2
+camera_device=${SPIKIVE_CAMERA_DEVICE:-/dev/v4l/by-id/usb-Generic_USB_Camera_200901010001-video-index0}
+start_items() {
+    boot_driver Lidar_Driver /livox_lidar_publisher2 livox_ros_driver2 msg_MID360s.launch
 
-case "${1:-mid360}" in
-    mid360) config="$HOME/.config/spikive/launch_config_mid360.yaml" ;;
-    *) echo "Usage: $0 [mid360]" >&2; exit 2 ;;
-esac
+    start_sdk
+    launch_tab "Foxglove Bridge" foxglove_bridge foxglove_bridge.launch "_drone_id:=$drone_id"
+    start_camera
+}
+
+launch_tab() {
+    local title=$1
+    shift
+    echo "Starting $title"
+    roslaunch --wait --screen --disable-title "$@" &
+    children+=("$!")
+}
+
+boot_driver() {
+    local name=$1 node=$2
+    shift 2
+    boot_drivers+=("$name")
+    if ! grep -Fxq "$node" <<< "$existing_nodes"; then
+        launch_tab "$name" "$@"
+    fi
+}
+
+start_sdk() {
+    local IFS=,
+    launch_tab "Spikive SDK" spikive_control_sdk spikive_control_sdk.launch \
+        "drone_id:=$drone_id" enable_manager:=true enable_flight:=false \
+        "manager_config:=$HOME/.config/spikive/launch_config_mid360.yaml" \
+        "boot_drivers:=[${boot_drivers[*]}]"
+}
+start_camera() {
+    if [[ ! -c $camera_device ]]; then
+        printf 'USB Camera 跳过，未找到 %s。\n' "$camera_device"
+    elif roslaunch --args /gimbal_image_rotate usb_gimbal_camera usb_camera.launch \
+            "video_device:=$camera_device" >/dev/null; then
+        launch_tab "USB Camera" usb_gimbal_camera usb_camera.launch "video_device:=$camera_device"
+    else
+        printf 'USB Camera 跳过，无法解析 gimbal_image_rotate。\n'
+    fi
+}
+
+if (( $# > 1 )) || [[ ${1:-mid360} != mid360 ]]; then
+    echo "Usage: $0 [mid360]" >&2
+    exit 2
+fi
+exec 9>"$HOME/.config/spikive/startup.lock"
+flock -n 9 || { echo "Spikive startup is already running."; exit 0; }
 
 source /opt/ros/noetic/setup.bash
 source "$HOME/driver_ws/devel/setup.bash" --extend
 source "$HOME/driver_ws/livox_devel/setup.bash" --extend
-source "$HOME/Spikive-v1.8.0-20261202/SDK/devel/setup.bash" --extend
 camera_prefix="$HOME/driver_ws/usb_cam_root/opt/ros/noetic"
 export CMAKE_PREFIX_PATH="$camera_prefix:$CMAKE_PREFIX_PATH"
 export ROS_PACKAGE_PATH="$camera_prefix/share:$ROS_PACKAGE_PATH"
 export LD_LIBRARY_PATH="$camera_prefix/lib:$LD_LIBRARY_PATH"
 export ROS_IP=192.168.86.50 ROS_MASTER_URI=http://127.0.0.1:11311 PYTHONUNBUFFERED=1
-test -r "$config"
+test -r "$HOME/.config/spikive/launch_config_mid360.yaml"
 
-pids=()
+children=()
+boot_drivers=()
+existing_nodes=
 cleanup() {
-    trap - EXIT INT TERM
-    if (( ${#pids[@]} )); then
-        kill -TERM "${pids[@]}" 2>/dev/null || true
-        wait "${pids[@]}" 2>/dev/null || true
+    if (( ${#children[@]} )); then
+        kill -TERM "${children[@]}" 2>/dev/null || true
+        wait "${children[@]}" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
-trap 'exit 0' INT TERM
-
-roslaunch --screen spikive_control_sdk spikive_control_sdk.launch drone_id:=2 enable_manager:=true enable_flight:=false "boot_drivers:=[Lidar_Driver]" "manager_config:=$config" &
-sdk_pid=$!
-pids+=("$sdk_pid")
-for ((attempt=0; attempt<40; attempt++)); do
-    kill -0 "$sdk_pid"
-    if rosservice uri /drone_2_manage_launch >/dev/null 2>&1; then break; fi
-    sleep 0.5
-done
-if (( attempt == 40 )); then
-    echo "Spikive Manager service failed to start" >&2
-    exit 1
-fi
-
-roslaunch --wait --screen livox_ros_driver2 msg_MID360s.launch &
-pids+=("$!")
-
-roslaunch --screen foxglove_bridge foxglove_bridge.launch &
-bridge_pid=$!
-pids+=("$bridge_pid")
-
-camera_device=${SPIKIVE_CAMERA_DEVICE:-/dev/v4l/by-id/usb-Generic_USB_Camera_200901010001-video-index0}
-if [[ -c "$camera_device" ]]; then
-    roslaunch --screen usb_gimbal_camera usb_camera.launch "video_device:=$camera_device" &
-    pids+=("$!")
+trap 'exit 0' TERM INT
+if rosparam get /run_id >/dev/null 2>&1; then
+    existing_nodes=$(rosnode list)
 else
-    echo "USB camera unavailable: $camera_device" >&2
+    roslaunch --core --disable-title &
+    children+=("$!")
 fi
-
+start_items
 wait -n || true
 echo "A monitored ROS launch exited" >&2
 exit 1
