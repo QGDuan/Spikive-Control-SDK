@@ -39,8 +39,8 @@ start_camera() {
     if [[ ! -c $camera_device ]]; then
         printf 'USB Camera 跳过，未找到 %s。\n' "$camera_device"
     elif roslaunch --args /gimbal_image_rotate usb_gimbal_camera usb_camera.launch \
-            "video_device:=$camera_device" rotation:=rotate_180 >/dev/null; then
-        launch_tab "USB Camera" usb_gimbal_camera usb_camera.launch "video_device:=$camera_device" rotation:=rotate_180
+            "video_device:=$camera_device" >/dev/null; then
+        launch_tab "USB Camera" usb_gimbal_camera usb_camera.launch "video_device:=$camera_device"
     else
         printf 'USB Camera 跳过，无法解析 gimbal_image_rotate。\n'
     fi
