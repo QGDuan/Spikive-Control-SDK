@@ -1,0 +1,15 @@
+<launch>
+  <!-- No /clock publication: health and timeouts must continue on the steady clock. -->
+  <param name="/use_sim_time" value="true"/>
+  <include file="$(find spikive_control_sdk)/launch/spikive_control_sdk.launch">
+    <arg name="drone_id" value="42"/>
+    <arg name="enable_flight" value="false"/>
+    <arg name="enable_localization" value="false"/>
+    <arg name="enable_map_record" value="false"/>
+    <arg name="enable_post_process" value="false"/>
+    <arg name="enable_data_mapping" value="false"/>
+  </include>
+  <test test-name="status" pkg="spikive_control_sdk" type="status_test.py" time-limit="80">
+    <param name="expected_sdk_version" value="1.8.0" type="str"/>
+  </test>
+</launch>

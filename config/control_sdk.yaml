@@ -20,6 +20,20 @@ topics:
 frames:
   world: world  # WayPoint 地图、重定位初值、Goto 目标及定位里程计的原生坐标；只校验，不做 TF
 
+status:
+  sys_status_topic: /mavros/sys_status
+  rc_topic: /mavros/rc/in
+  mid360_topic: /livox/lidar
+  vehicle_info_service: /mavros/vehicle_info_get
+  flight_timeout_s: 3.0
+  stream_timeout_s: 1.0
+  low_rate_hz: 7.0
+  low_quality_duration_s: 2.0
+  mid360_min_points: 10000  # 108 的正常样本为 19584–20160 点/帧，0 关闭稀疏判定
+  slam_expected: true  # 机载明确停用时可设为 false，仍监听外部里程计
+  planner_manifest: ""  # 可选，构建产物的版本清单绝对路径
+  slam_manifest: ""
+
 actions:
   takeoff: /nav/flight/takeoff
   land: /nav/flight/land

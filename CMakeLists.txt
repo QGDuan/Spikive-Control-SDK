@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(spikive_control_sdk)
 
-find_package(catkin REQUIRED COMPONENTS actionlib actionlib_msgs controller_msgs geometry_msgs
+find_package(catkin REQUIRED COMPONENTS actionlib actionlib_msgs controller_msgs geometry_msgs livox_ros_driver2
   mavros_msgs message_generation nav_msgs quadrotor_msgs pcl_conversions sensor_msgs rosbag roscpp std_msgs)
 find_package(PCL REQUIRED COMPONENTS io)
 find_package(OpenSSL REQUIRED)
@@ -10,11 +10,11 @@ find_package(Threads REQUIRED)
 
 add_action_files(FILES takeoff.action land.action goto.action return_home.action relocalize.action Record.action PostProcess.action)
 add_service_files(FILES LoadMap.srv EmergencyCmd.srv ManageLaunch.srv)
-add_message_files(FILES LocalizationStatus.msg FlightState.msg AutoManager.msg)
+add_message_files(FILES LocalizationStatus.msg FlightState.msg AutoManager.msg HealthStatus.msg VersionStatus.msg)
 generate_messages(DEPENDENCIES actionlib_msgs std_msgs geometry_msgs)
 catkin_package(INCLUDE_DIRS include
   LIBRARIES ${PROJECT_NAME} spikive_localization_sdk spikive_record_io spikive_post_process_io
-  CATKIN_DEPENDS actionlib actionlib_msgs controller_msgs mavros_msgs message_runtime nav_msgs
+  CATKIN_DEPENDS actionlib actionlib_msgs controller_msgs livox_ros_driver2 mavros_msgs message_runtime nav_msgs
                  quadrotor_msgs rosbag roscpp std_msgs geometry_msgs sensor_msgs pcl_conversions)
 
 function(sdk_target target)
@@ -54,10 +54,14 @@ target_link_libraries(spikive_post_process_node spikive_post_process_io Threads:
 add_executable(spikive_data_mapping_node src/data_mapping_node.cpp src/visual_pointcloud.cpp)
 sdk_target(spikive_data_mapping_node)
 target_link_libraries(spikive_data_mapping_node ${catkin_LIBRARIES})
+add_executable(spikive_status_node src/status_node.cpp)
+sdk_target(spikive_status_node)
+target_compile_definitions(spikive_status_node PRIVATE SPIKIVE_SDK_VERSION="${${PROJECT_NAME}_VERSION}")
+target_link_libraries(spikive_status_node ${PROJECT_NAME} OpenSSL::Crypto Threads::Threads)
 
 install(TARGETS ${PROJECT_NAME} spikive_localization_sdk spikive_record_io spikive_post_process_io
   spikive_flight_node spikive_localization_node spikive_map_record_node spikive_post_process_node
-  spikive_data_mapping_node
+  spikive_data_mapping_node spikive_status_node
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
@@ -89,6 +93,8 @@ if(CATKIN_ENABLE_TESTING)
   catkin_install_python(PROGRAMS test/recording_test.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
   catkin_install_python(PROGRAMS test/post_process_test.py test/fake_lio_node.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
   catkin_install_python(PROGRAMS test/manager_test.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  catkin_install_python(PROGRAMS test/status_test.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  add_rostest(test/status.test)
   add_rostest(test/manager.test)
   catkin_add_nosetests(test/manager_readiness_test.py)
   add_rostest(test/sdk_integration.test)

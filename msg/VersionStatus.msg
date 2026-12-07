@@ -1,0 +1,5 @@
+std_msgs/Header header
+string sdk_version
+string flight_controller_version
+string planner_revision
+string slam_revision

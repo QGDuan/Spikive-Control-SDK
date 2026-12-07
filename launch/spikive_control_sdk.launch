@@ -1,6 +1,11 @@
 <launch>
   <arg name="drone_id" default="1"/>
   <arg name="config_file" default="$(find spikive_control_sdk)/config/control_sdk.yaml"/>
+  <arg name="enable_status" default="true"/>
+  <include if="$(arg enable_status)" file="$(find spikive_control_sdk)/launch/status.launch">
+    <arg name="drone_id" value="$(arg drone_id)"/>
+    <arg name="config_file" value="$(arg config_file)"/>
+  </include>
   <arg name="enable_manager" default="false"/>
   <arg name="manager_config" default="$(find spikive_control_sdk)/config/manager/launch_config.yaml"/>
   <arg name="boot_drivers" default="[]"/>

@@ -45,6 +45,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 import rospkg
 import rospy
 import yaml
+from std_msgs.msg import Bool
 
 from spikive_control_sdk.msg import AutoManager
 from spikive_control_sdk.srv import ManageLaunch, ManageLaunchRequest, ManageLaunchResponse
@@ -312,11 +313,15 @@ class NodeManager:
         self._operation_lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._refresh_lock = threading.Lock()
-        self._refresh_running_nodes()
+        registry_known = self._refresh_running_nodes()
         self._recover_state()
 
         # ---- ROS I/O --------------------------------------------------------
         self._status_pub = rospy.Publisher(self.status_topic, AutoManager, queue_size=10)
+        self._slam_expected_pub = rospy.Publisher(
+            f"/drone_{self.drone_id}_slam_expected", Bool, queue_size=1, latch=True)
+        if registry_known and "LIO" in self.processes:
+            self._slam_expected_pub.publish(Bool(data=self._check_subsystem("LIO") != ST_NOT_RUNNING))
 
         if _MAVROS_AVAILABLE:
             self._mavros_state_sub = rospy.Subscriber(
@@ -507,6 +512,8 @@ class NodeManager:
         if reason:
             return ManageLaunchResponse(False, reason, [], "rejected")
         if not starting and stopped:
+            if "LIO" in names and "LIO" in self.processes:
+                self._slam_expected_pub.publish(Bool(data=False))
             return completed
         if starting and name != "All":
             missing = [dep for dep in self.launches[name]["depends_on"]
@@ -558,6 +565,8 @@ class NodeManager:
                 if process.is_alive() and status == ST_READY:
                     return None
                 return f"'{name}' is partially running; stop it before restarting"
+            if name == "LIO":
+                self._slam_expected_pub.publish(Bool(data=True))
             return self._start_launch(name)
         else:
             process.stop()
@@ -567,6 +576,8 @@ class NodeManager:
                 if not self._refresh_running_nodes():
                     return "Cannot query ROS node registry"
                 if self._check_subsystem(name) == ST_NOT_RUNNING and not process.has_group():
+                    if name == "LIO":
+                        self._slam_expected_pub.publish(Bool(data=False))
                     return None
                 if time.monotonic() >= deadline:
                     return f"'{name}' still has registered nodes or a process group after stopping"

@@ -16,6 +16,7 @@ import rospy
 import rostest
 import yaml
 from mavros_msgs.msg import State
+from std_msgs.msg import Bool
 from spikive_control_sdk.msg import AutoManager
 from spikive_control_sdk.srv import ManageLaunch, ManageLaunchRequest
 
@@ -96,6 +97,9 @@ class ManagerLifecycle(unittest.TestCase):
     def status(self):
         return rospy.wait_for_message(PREFIX + "auto_manager_status", AutoManager, timeout=5)
 
+    def slam_expected(self):
+        return rospy.wait_for_message(PREFIX + "slam_expected", Bool, timeout=3).data
+
     def keep_disarmed(self):
         timer = rospy.Timer(rospy.Duration(0.2), lambda _: self.state.publish(State(armed=False)))
         self.addCleanup(timer.shutdown)
@@ -107,6 +111,7 @@ class ManagerLifecycle(unittest.TestCase):
 
     def test_dependencies_and_mixed_operations(self):
         self.keep_disarmed()
+        self.assertFalse(self.slam_expected())
         # No member, then one of two members, of LIO is present.
         self.assertEqual(list(self.call("Planner", START).unready_dependencies), ["LIO"])
         self.assertFalse((self.root / "planner").exists())
@@ -117,6 +122,7 @@ class ManagerLifecycle(unittest.TestCase):
         self.stop_process(self._probe_process)
         self.wait_until(lambda: "/readiness_probe" not in rosnode.get_node_names())
         self.assert_call("LIO", START)
+        self.assertTrue(self.slam_expected())
         lio_pid = self.pid("LIO")
         with ThreadPoolExecutor(1) as executor:
             pending = executor.submit(self.call, "Planner", START)
@@ -138,6 +144,7 @@ class ManagerLifecycle(unittest.TestCase):
         self.assertEqual(self.pid("WaypointRecorder"), waypoint_pid)
         planner_pid = self.pid("Planner")
         self.assert_call("LIO", STOP)
+        self.assertFalse(self.slam_expected())
         self.assertEqual(self.pid("Planner"), planner_pid)
         self.assertEqual(self.pid("WaypointRecorder"), waypoint_pid)
         self.assertEqual(self.status().mode, "partial")

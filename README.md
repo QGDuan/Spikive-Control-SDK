@@ -10,12 +10,35 @@ ROS1 Noetic SDK，负责已有命令转发、状态监视和数据整理。当�
 | `spikive_map_record_node` | 独立 rosbag 录制；命令行指定 topics，停止后保存 | SDK 管理的 ROS 原生 Recorder |
 | `spikive_post_process_node` | 读取已关闭 bag 的 registered cloud，全量拼接导出 PCD | SDK 原生 rosbag + PCL |
 | `spikive_data_mapping_node` | Odometry / PointCloud 原样映射、可视化点云抽稀 | SLAM fusion_repub |
+| `spikive_status_node` | 2 Hz 组件健康状态、latched 版本状态 | MAVROS、MID360、SLAM、Manager、部署清单 |
 
 ```bash
 roslaunch spikive_control_sdk spikive_control_sdk.launch drone_id:=2
 ```
 
-`drone_id` 默认 1，须与现有后端一致。各节点也可分别用 `flight.launch`、`localization.launch`、`map_record.launch`、`post_process.launch`、`data_mapping.launch` 启动；总 launch 支持 `enable_<模块>:=false`。Manager 默认关闭。原机载入口切换到 SDK Manager 时，使用 `enable_manager:=true` 并移除原 `astro_manager` 启动命令。
+`drone_id` 默认 1，须与现有后端一致。各节点也可分别用 `flight.launch`、`localization.launch`、`map_record.launch`、`post_process.launch`、`data_mapping.launch`、`status.launch` 启动；总 launch 支持 `enable_<模块>:=false`。Manager 默认关闭。原机载入口切换到 SDK Manager 时，使用 `enable_manager:=true` 并移除原 `astro_manager` 启动命令。
+
+### 健康与版本状态
+
+`/nav/status/health`（`HealthStatus`）以 2 Hz 发布。字段 `flight_controller`、`mid360_cloud`、`slam_odometry`、`rc_input` 共用 UNKNOWN=0、OK=1、WARN=2、ERROR=3、DISABLED=4。
+
+| 字段 | 默认判定 |
+| --- | --- |
+| flight_controller | MAVROS 连接状态超时 3 s 或显式断连为 ERROR。检查 SYS_STATUS 同时存在且启用的主陀螺仪、加速度计、磁力计、气压计健康位，失败为 ERROR。仅 SYS_STATUS 过期为 WARN。 |
+| mid360_cloud | `/livox/lidar` 的 CustomMsg 断流 1 s 为 ERROR，持续 2 s 低于 7 Hz 或每帧少于 10000 点为 WARN。 |
+| slam_odometry | 复用 `topics/navigation_odometry` 和 `frames/world`。断流 1 s、位姿无效或时间戳 1 s 无进展为 ERROR，持续低频为 WARN。Manager 成功停止 LIO 后为 DISABLED，有效外部里程计重新推进时恢复监控。独立运行可在 YAML 设置 `status/slam_expected`。 |
+| rc_input | 飞控掉线或状态过期时 UNKNOWN。存在有效 PWM 通道时 OK，超时 1 s、空通道或所有通道无效时 ERROR。 |
+
+超时和频率使用单调时钟，首帧等待期间为 UNKNOWN。配置见 `config/control_sdk.yaml` 的 `status` 段。
+
+`/nav/status/version`（`VersionStatus`）启动即发布，采用 latched，只在字段变化时更新。SDK 版本来自构建时 package.xml，PX4 版本来自 MAVROS 的 vehicle_info_get 有效位和软件版本。飞控断连后恢复 unknown，重连重新查询。Planner 和 SLAM 版本通过 `status/planner_manifest`、`status/slam_manifest` 指定构建产物清单。
+
+清单为一行 `<完整 Git 提交号> <产物 SHA256> <产物绝对路径>`，在确认源归档与构建产物的关联后随部署生成。SDK 启动时核验指定产物的 SHA256，清单缺失、格式无效或哈希不匹配时上报 unknown。切换部署产物后同步更新清单并重启状态节点。
+
+```bash
+rostopic echo /nav/status/health
+rostopic echo -n1 /nav/status/version
+```
 
 ### Manager 启停接口
 
