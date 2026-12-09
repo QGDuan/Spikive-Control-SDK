@@ -38,10 +38,18 @@ start_sdk() {
 start_camera() {
     if [[ ! -c $camera_device ]]; then
         printf 'USB Camera 跳过，未找到 %s。\n' "$camera_device"
-    elif roslaunch --args /gimbal_image_rotate usb_gimbal_camera usb_camera.launch \
+    elif ! command -v v4l2-ctl >/dev/null 2>&1; then
+        printf 'USB Camera 使用默认曝光，未找到 v4l2-ctl。\n'
+    else
+        if ! v4l2-ctl -d "$camera_device" \
+                --set-ctrl=auto_exposure=3,exposure_dynamic_framerate=0; then
+            printf 'USB Camera 自动曝光或固定帧率设置失败，请检查 V4L2 控件。\n'
+        fi
+    fi
+    if [[ -c $camera_device ]] && roslaunch --args /gimbal_image_rotate usb_gimbal_camera usb_camera.launch \
             "video_device:=$camera_device" rotation:=rotate_180 >/dev/null; then
         launch_tab "USB Camera" usb_gimbal_camera usb_camera.launch "video_device:=$camera_device" rotation:=rotate_180
-    else
+    elif [[ -c $camera_device ]]; then
         printf 'USB Camera 跳过，无法解析 gimbal_image_rotate。\n'
     fi
 }
@@ -60,7 +68,9 @@ camera_prefix="$HOME/driver_ws/usb_cam_root/opt/ros/noetic"
 export CMAKE_PREFIX_PATH="$camera_prefix:$CMAKE_PREFIX_PATH"
 export ROS_PACKAGE_PATH="$camera_prefix/share:$ROS_PACKAGE_PATH"
 export LD_LIBRARY_PATH="$camera_prefix/lib:$LD_LIBRARY_PATH"
-export ROS_IP=192.168.86.50 ROS_MASTER_URI=http://127.0.0.1:11311 PYTHONUNBUFFERED=1
+# Follow the v1.8 launcher: use the sourced ROS environment and local hostname.
+# The ground station connects to Foxglove on the device's current network address.
+export PYTHONUNBUFFERED=1 ROSCONSOLE_STDOUT_LINE_BUFFERED=1
 test -r "$HOME/.config/spikive/launch_config_mid360.yaml"
 
 children=()
