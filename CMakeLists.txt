@@ -9,7 +9,7 @@ find_package(Boost REQUIRED COMPONENTS filesystem system)
 find_package(Threads REQUIRED)
 
 add_action_files(FILES takeoff.action land.action goto.action return_home.action relocalize.action Record.action PostProcess.action)
-add_service_files(FILES LoadMap.srv EmergencyCmd.srv ManageLaunch.srv)
+add_service_files(FILES LoadMap.srv EmergencyCmd.srv ManageLaunch.srv TakePhoto.srv)
 add_message_files(FILES LocalizationStatus.msg FlightState.msg AutoManager.msg)
 generate_messages(DEPENDENCIES actionlib_msgs std_msgs geometry_msgs)
 catkin_package(INCLUDE_DIRS include
@@ -62,7 +62,7 @@ install(TARGETS ${PROJECT_NAME} spikive_localization_sdk spikive_record_io spiki
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY include/${PROJECT_NAME}/ DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
-catkin_install_python(PROGRAMS scripts/node_manager.py scripts/handheld_view_tf.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+catkin_install_python(PROGRAMS scripts/node_manager.py scripts/handheld_view_tf.py scripts/handheld_photo.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 
 if(CATKIN_ENABLE_TESTING)
@@ -90,6 +90,8 @@ if(CATKIN_ENABLE_TESTING)
   catkin_install_python(PROGRAMS test/post_process_test.py test/fake_lio_node.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
   catkin_install_python(PROGRAMS test/manager_test.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
   add_rostest(test/manager.test)
+  catkin_install_python(PROGRAMS test/handheld_photo_test.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  add_rostest(test/handheld_photo.test)
   catkin_add_nosetests(test/manager_readiness_test.py)
   add_rostest(test/sdk_integration.test)
   add_rostest(test/data_mapping.test)

@@ -31,7 +31,7 @@ boot_driver() {
 start_sdk() {
     local IFS=,
     launch_tab "Spikive SDK" spikive_control_sdk spikive_control_sdk.launch \
-        "drone_id:=$drone_id" enable_manager:=true enable_flight:=false \
+        "drone_id:=$drone_id" enable_manager:=true enable_flight:=false enable_handheld_photo:=true \
         "manager_config:=$HOME/.config/spikive/launch_config_mid360.yaml" \
         "boot_drivers:=[${boot_drivers[*]}]"
 }

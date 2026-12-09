@@ -1,0 +1,6 @@
+<launch>
+  <node pkg="spikive_control_sdk" type="handheld_photo.py" name="handheld_photo">
+    <param name="drone_id" value="2"/>
+  </node>
+  <test test-name="handheld_photo_test" pkg="spikive_control_sdk" type="handheld_photo_test.py" time-limit="35"/>
+</launch>

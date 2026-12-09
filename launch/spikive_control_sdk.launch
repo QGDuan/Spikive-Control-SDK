@@ -10,6 +10,10 @@
     <arg name="boot_drivers" value="$(arg boot_drivers)"/>
   </include>
   <arg name="enable_flight" default="true"/>
+  <arg name="enable_handheld_photo" default="false"/>
+  <node if="$(arg enable_handheld_photo)" pkg="spikive_control_sdk" type="handheld_photo.py" name="handheld_photo" output="screen">
+    <param name="drone_id" value="$(arg drone_id)" type="int"/>
+  </node>
   <include if="$(arg enable_flight)" file="$(find spikive_control_sdk)/launch/flight.launch">
     <arg name="drone_id" value="$(arg drone_id)"/>
     <arg name="config_file" value="$(arg config_file)"/>
