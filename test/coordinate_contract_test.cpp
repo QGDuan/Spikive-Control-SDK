@@ -12,6 +12,8 @@ TEST(CoordinateContract, DroneTwoUsesBackendTopics)
   auto config = Config::forDrone(2);
   EXPECT_EQ(config.drone_state_topic, "/drone_2_state");
   EXPECT_EQ(config.navigation_odometry_topic, "/drone_2_visual_slam/odom");
+  EXPECT_EQ(config.planning_speed_service, "/drone_2_ego_planner_node/planning_speed");
+  EXPECT_EQ(config.yaw_override_topic, "/drone_2_control/yaw_override");
   EXPECT_EQ(config.localization_map_topic, "/drone_2_localization_pcl");
   EXPECT_EQ(config.initial_pose_topic, "/drone_2_initialpose");
   EXPECT_EQ(config.match_status_topic, "/drone_2_localization_match_status");

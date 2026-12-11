@@ -4,6 +4,5 @@
   <include file="$(find spikive_control_sdk)/launch/spikive_control_sdk.launch">
     <arg name="drone_id" value="42"/>
   </include>
-  <param name="/spikive_flight_node/goto/stable_time" value="0.15"/>
   <test test-name="sdk_v14_integration" pkg="spikive_control_sdk" type="sdk_integration_test.py" time-limit="100"/>
 </launch>

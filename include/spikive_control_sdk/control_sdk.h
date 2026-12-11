@@ -10,6 +10,10 @@
 #include <mavros_msgs/State.h>
 #include <nav_msgs/Odometry.h>
 #include <ros/ros.h>
+#include <traj_utils/ReachDistance.h>
+#include <traj_utils/ObstacleClearance.h>
+#include <traj_utils/ObstaclePolicy.h>
+#include <traj_utils/PlanningSpeed.h>
 
 #include <cstdint>
 #include <functional>
@@ -44,6 +48,11 @@ public:
   bool hasPosition() const { return have_position_; }
   const nav_msgs::Odometry& odometry() const { return odometry_; }
   bool hasNavigationOdometry() const { return have_navigation_odometry_; }
+  bool hasFreshNavigationOdometry(double timeout_s) const
+  {
+    return have_navigation_odometry_ &&
+           (ros::SteadyTime::now() - navigation_progress_).toSec() <= timeout_s;
+  }
   const nav_msgs::Odometry& navigationOdometry() const { return navigation_odometry_; }
   double altitudeZ() const { return altitude_z_; }
   float groundClearance() const { return ground_clearance_; }
@@ -54,11 +63,10 @@ public:
   std::uint64_t goalSequence() const { return goal_sequence_; }
   const quadrotor_msgs::GoalSet& observedGoal() const { return observed_goal_; }
   const controller_msgs::cmd& observedCommand() const { return observed_command_; }
-  bool hasSpeedSubscriber() const { return speed_pub_.getNumSubscribers() > 0; }
-  bool hasYawBackend() const
-  { return yaw_pub_.getNumSubscribers() > 0 && yaw_status_sub_.getNumPublishers() > 0 && yaw_status_sequence_ > 0; }
-  std::uint64_t yawStatusSequence() const { return yaw_status_sequence_; }
-  const std::string& yawStatus() const { return yaw_status_; }
+  bool hasPlanningSpeedService() { return speed_client_.exists(); }
+  bool hasYawBackend() const { return yaw_pub_.getNumSubscribers() > 0; }
+  // 可复制句柄供隔离工作线程调用；普通状态和 Action 回调仍使用单线程。
+  ros::ServiceClient planningSpeedClient() const { return speed_client_; }
 
   // 各发布一次既有命令，返回发送时间戳；不是控制器 ACK。
   ros::Time takeoff();
@@ -67,8 +75,16 @@ public:
   ros::Time resume();  // cmd=4，沿用 WayPoint 的 Continue 协议。
   ros::Time hold();  // cmd=5，沿用已有轨迹分支的位置保持。
   ros::Time goTo(float x, float y, float z);  // 原生局部坐标直接转发给 GoalSet。
-  void setPlanningSpeed(double speed);  // 新 Planner 的持续速度上限，不写参数服务器。
-  void setArrivalYaw(double yaw);  // 原生世界轴绝对弧度；仅转发一次，不 latch。
+  // 同步服务调用。返回传输结果，业务结果及实际限幅值在 response 中。
+  bool setPlanningSpeed(double speed, traj_utils::PlanningSpeed::Response& response);
+  bool queryPlanningSpeed(traj_utils::PlanningSpeed::Response& response);
+  bool queryReachDistance(traj_utils::ReachDistance::Response& response);
+  bool setReachDistance(double value, traj_utils::ReachDistance::Response& response);
+  bool queryObstacleClearance(traj_utils::ObstacleClearance::Response& response);
+  bool setObstacleClearance(double value, traj_utils::ObstacleClearance::Response& response);
+  bool queryObstaclePolicy(traj_utils::ObstaclePolicy::Response& response);
+  bool setObstaclePolicy(const std::string& value, traj_utils::ObstaclePolicy::Response& response);
+  void setYawOverride(bool enabled, double yaw);  // 原生 ENU 绝对弧度；不 latch。
 
 private:
   ros::Time sendCommand(std::uint8_t command);
@@ -82,10 +98,11 @@ private:
 
   ros::Publisher control_pub_;
   ros::Publisher goal_pub_;
-  ros::Publisher speed_pub_, yaw_pub_;
-  ros::Subscriber yaw_status_sub_;
-  std::string yaw_status_;
-  std::uint64_t yaw_status_sequence_{0};
+  ros::ServiceClient reach_distance_client_;
+  ros::ServiceClient obstacle_clearance_client_;
+  ros::ServiceClient obstacle_policy_client_;
+  ros::ServiceClient speed_client_;
+  ros::Publisher yaw_pub_;
   ros::Subscriber state_sub_;
   ros::Subscriber mavros_sub_;
   ros::Subscriber extended_sub_;
@@ -102,6 +119,7 @@ private:
   mavros_msgs::ExtendedState extended_state_;
   nav_msgs::Odometry odometry_;
   nav_msgs::Odometry navigation_odometry_;
+  ros::SteadyTime navigation_progress_;
   StateCallback state_callback_;
   UpdateCallback update_callback_;
   bool have_drone_state_{false};

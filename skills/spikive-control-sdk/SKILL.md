@@ -32,7 +32,7 @@ SDK 负责命令转发、状态监视和接口整理。用户要求的范围决�
 - 保留 SLAM/Planner/WayPoint 的源码和坐标约定；除非用户明确扩大范围，不通过修改后端满足外部接口。不重新定义原点、换轴、加负号或绕过既有控制器发 setpoint。
 - 仅话题映射使用已有 remap/relay/配置，保留消息类型、字段、Header、数值与采样时间。重命名话题不改变 frame；修改 frame 字符串不构成坐标变换，也不能把低频缓存变成高频观测。
 - 说明每个位置/姿态的原点、轴向、单位、参考 frame、时间以及变换方向。未知的地理东/北、body 与 base_link 外参或飞控本地原点对齐，明确保留未知，不根据名称猜测。
-- 当前项目地图、初值及导航目标使用原生 world。Goto 距离和到达时长读取 Planner 同源 `/drone_{id}_visual_slam/odom`，检查 frame、非零时间戳和有限 xyz；不回退到 MAVROS 位置。MAVROS 仍用于起飞相对高度、速度模长、连接及起降状态。
+- 当前项目地图、初值及导航目标使用原生 world。Goto 距离反馈读取 Planner 同源 `/drone_{id}_visual_slam/odom`，检查 frame、非零时间戳和有限 xyz；不回退到 MAVROS 位置。MAVROS 仍用于起飞相对高度、速度模长、连接及起降状态。
 - 所有接口坐标要求以现有 SDK 定义为准：导航 world/body、初值 world；既有地图回显 map 和匹配结果 map→world 保留。不能自行换成 map/base_link，也不能把既有修正变换的标签全部改成 world。
 - Odometry 和 PointCloud 上报沿用 SLAM 源消息及实际频率，只映射话题名称；不补算 twist、拼接 MAVROS 速度或重定义点结构。协方差沿用用户确认的另一版本成果，本轮不重复开发；以实际接入版本核验有效内容。
 - fusion_repub 初始化前后都可能标 world，数值分别来自启动坐标与对齐后的地图坐标。diff_odom 是修正变换，不是机体位姿；不能再次修正已对齐的导航输出。source twist/协方差未填时，默认零不是有效速度或零误差。
@@ -45,8 +45,8 @@ SDK 负责命令转发、状态监视和接口整理。用户要求的范围决�
 - Takeoff：cmd=1；成功用新的 tookoff 且连接有效。V1.4 的 target_altitude=0 沿用后端高度，非零拒绝 20；timeout 已实现，不增加虚构 STABILIZING。
 - Land：cmd=2；新 landed 加新 MAVROS ON_GROUND 确认着地，连接有效；V1.4 上锁信息在 phase=3 报告，依据新的 State.connected 且 !armed，Result 不再含 disarmed。LANDING 不能当触地检测，height 使用有效 bottom_clearance，不混用坐标 z 或前方地形高度。
 - V1.4 Land 阶段为 1 DESCENDING、2 TOUCHDOWN、3 DISARMED，已删除 GROUND_DETECT；不沿用旧版同编号含义。
-- Goto：Continue cmd=4→0.2 s→原生 GoalSet，延迟不是 ACK；新 reached 配合同源里程计距离及稳定时长。1.4.1 对接新后端 planning/max_vel、yaw_override；不向 GoalSet 添加字段。yaw 在位置满足到达判据后发一次，要求发送后新 pending→turning→done，期间保持 HOLDING；历史 latched done 不能成功，后端 idle/新目标或再次 pending 结束跟踪。String 无请求 ID，不声称严格任务关联；参数/坐标保持原生，SDK 不自行算转向控制。
-- Goto/Return 的 speed>0 仅转发持续生效的规划速度上限；speed<=0 不发话题、不恢复启动值；完成/取消/超时不回滚速度。缺对应后端接口时拒绝 20，全部准入通过才允许改变速度；发布不是实际速度已达到或规划器执行 ACK。
+- Goto 采用新版 traj_utils/YawOverride，在 Continue cmd=4→0.2 s→原生 GoalSet 之前设置 ENU 绝对弧度航向。yaw_enable=true 在移动前启用覆盖，用于侧飞；false 显式发送 enabled=false，交还新鲜 Planner 航向。成功要求实际 GoalSet 下发后控制器按时间推进先报告 reached=false、再报告 true，实际航向完成情况尚未确认。跨话题只有本地发布顺序，延迟不构成 ACK。参数/坐标保持原生，SDK 只转发后端航向接口。
+- Goto/Return 的 speed>0 调用 traj_utils/PlanningSpeed 设置持续规划上限，验证传输、success 和实际返回上限，记录 clamped/message。speed<=0 沿用当前值。全部准入通过后才调用服务，普通回调保持单线程，服务在独立工作线程中执行，等待包含在 Action timeout 内。取消/超时后过滤晚到响应，已提交服务可能仍改变后端速度。每个节点至多一个在途调速调用，其返回前后续 Goto/Return 拒绝 21，Takeoff/Land 按正常任务槽准入。缺接口拒绝 20，服务失败返回 12。配置使用 services/planning_speed 与 topics/yaw_override。完成/取消/超时后后端保留已收到的速度与偏航覆盖。
 - Return：cmd=3；返航点归 FlightManager，不自动取 SDK 起飞点或重定位初值。false→true 的 returned 仍不是目标 ACK；不自动降落。连续 cmd=3 也不保证重新派发。V1.4 还需观察命令后新 GoalSet，距离用其减导航位置，缺值 NaN。
 - 四个飞行 Action 共用本节点任务槽，不约束外部发布者。取消仅结束跟踪；Goto 取消可撤销未触发的定时发送，不撤回已发命令，不额外悬停/停桨/降落。
 - Emergency 的 HOVER/STOP 均转 cmd=5 位置保持，RESUME 转 cmd=4 当前点继续；需已知空中、目标和轨迹分支。success 只确认转发；显式命令终止现有飞行跟踪，不恢复旧航线。
@@ -57,7 +57,7 @@ SDK 负责命令转发、状态监视和接口整理。用户要求的范围决�
 - FlightState 以 2 Hz 发布可确定的控制器/MAVROS/命令状态；无 UNKNOWN 枚举时无依据不发，不能伪造 AVOIDING，缓存时间不代表数据新鲜。
 - 数据映射发布端禁用 roscpp 的 Header.seq 自动改写；用序列化消息比较检查完整透传。
 - data_mapping 已整合 visual_pointcloud_node 的按点序抽稀逻辑；完整点云仍原样映射，可视化独立输出默认保留 10%。配置用 visual_pointcloud 的开关/输入/输出/keep_ratio；复制完整点记录并保留 Header、字段和原生 frame，不新增体素平均或 NaN 过滤，不同时启动原节点向同一输出发布。
-- 控制器 reach_dist 保留既有启动配置，禁止飞行中修改。SDK 距离监视阈值与后端控制阈值分开说明，不把 SDK 参数更新结果解释成控制器值已改变。
+- 运行时通过 ReachDistance、ObstacleClearance、ObstaclePolicy 查询或设置后端实际值。ObstacleEvent 随源转发并保留完整 Header。Goto 的距离仅供反馈；匹配当前请求的 GoalStatus.goal_unexecutable=true 以错误码 12 结束本次跟踪，其余诊断补充等待原因。
 
 ## 实现、校验与交付
 

@@ -2,13 +2,11 @@
 
 #include <controller_msgs/cmd.h>
 #include <quadrotor_msgs/GoalSet.h>
-#include <std_msgs/Float64.h>
-#include <std_msgs/String.h>
+#include <traj_utils/YawOverride.h>
 
 #include <cmath>
 #include <string>
 #include <utility>
-#include <set>
 #include <stdexcept>
 
 namespace spikive_control_sdk
@@ -30,21 +28,13 @@ ControlSdk::ControlSdk(ros::NodeHandle& nh, const Config& config)
   : drone_id_(config.drone_id), world_frame_(config.world_frame)
 {
   config.validate();
-  if (std::set<std::string>{nh.resolveName(config.planning_speed_topic), nh.resolveName(config.yaw_override_topic),
-                            nh.resolveName(config.yaw_status_topic)}.size() != 3)
-    throw std::invalid_argument("Planning speed/yaw topics resolve to the same name");
   control_pub_ = nh.advertise<controller_msgs::cmd>(config.control_topic, 1, false);
   goal_pub_ = nh.advertise<quadrotor_msgs::GoalSet>(config.goal_topic, 1, false);
-  speed_pub_ = nh.advertise<std_msgs::Float64>(config.planning_speed_topic, 1, false);
-  yaw_pub_ = nh.advertise<std_msgs::Float64>(config.yaw_override_topic, 1, false);
-  yaw_status_sub_ = nh.subscribe<std_msgs::String>(config.yaw_status_topic, 20,
-    [this](const std_msgs::String::ConstPtr& msg)
-    {
-      if (msg->data != "idle" && msg->data != "pending" && msg->data != "turning" && msg->data != "done") return;
-      yaw_status_ = msg->data;
-      ++yaw_status_sequence_;
-      notifyUpdate();
-    });
+  reach_distance_client_ = nh.serviceClient<traj_utils::ReachDistance>(config.reach_distance_service);
+  obstacle_clearance_client_ = nh.serviceClient<traj_utils::ObstacleClearance>(config.obstacle_clearance_service);
+  obstacle_policy_client_ = nh.serviceClient<traj_utils::ObstaclePolicy>(config.obstacle_policy_service);
+  speed_client_ = nh.serviceClient<traj_utils::PlanningSpeed>(config.planning_speed_service);
+  yaw_pub_ = nh.advertise<traj_utils::YawOverride>(config.yaw_override_topic, 1, false);
   state_sub_ = nh.subscribe(config.drone_state_topic, 10, &ControlSdk::stateCallback, this);
   mavros_sub_ = nh.subscribe(config.mavros_state_topic, 10, &ControlSdk::mavrosCallback, this);
   extended_sub_ = nh.subscribe(config.extended_state_topic, 10, &ControlSdk::extendedCallback, this);
@@ -116,19 +106,77 @@ ros::Time ControlSdk::goTo(float x, float y, float z)
   return stamp;
 }
 
-void ControlSdk::setPlanningSpeed(double speed)
+bool ControlSdk::setPlanningSpeed(double speed, traj_utils::PlanningSpeed::Response& response)
 {
   if (!std::isfinite(speed) || speed <= 0) throw std::invalid_argument("Planning speed must be finite and positive");
-  std_msgs::Float64 msg;
-  msg.data = speed;
-  speed_pub_.publish(msg);
+  traj_utils::PlanningSpeed service;
+  service.request.set_speed = true;
+  service.request.max_speed = speed;
+  const bool transported = speed_client_.call(service);
+  response = service.response;
+  return transported;
 }
 
-void ControlSdk::setArrivalYaw(double yaw)
+bool ControlSdk::queryPlanningSpeed(traj_utils::PlanningSpeed::Response& response)
 {
-  if (!std::isfinite(yaw)) throw std::invalid_argument("Arrival yaw must be finite");
-  std_msgs::Float64 msg;
-  msg.data = yaw;
+  traj_utils::PlanningSpeed service;
+  service.request.set_speed = false;
+  const bool transported = speed_client_.call(service);
+  response = service.response;
+  return transported;
+}
+
+bool ControlSdk::queryReachDistance(traj_utils::ReachDistance::Response& response)
+{
+  traj_utils::ReachDistance::Request request;
+  request.set_distance = false;
+  return reach_distance_client_.call(request, response);
+}
+
+bool ControlSdk::setReachDistance(double value, traj_utils::ReachDistance::Response& response)
+{
+  traj_utils::ReachDistance::Request request;
+  request.set_distance = true;
+  request.reach_dist = value;
+  return reach_distance_client_.call(request, response);
+}
+
+bool ControlSdk::queryObstacleClearance(traj_utils::ObstacleClearance::Response& response)
+{
+  traj_utils::ObstacleClearance::Request request;
+  request.set_distance = false;
+  return obstacle_clearance_client_.call(request, response);
+}
+
+bool ControlSdk::setObstacleClearance(double value, traj_utils::ObstacleClearance::Response& response)
+{
+  traj_utils::ObstacleClearance::Request request;
+  request.set_distance = true;
+  request.clearance = value;
+  return obstacle_clearance_client_.call(request, response);
+}
+
+bool ControlSdk::queryObstaclePolicy(traj_utils::ObstaclePolicy::Response& response)
+{
+  traj_utils::ObstaclePolicy::Request request;
+  request.set_policy = false;
+  return obstacle_policy_client_.call(request, response);
+}
+
+bool ControlSdk::setObstaclePolicy(const std::string& value, traj_utils::ObstaclePolicy::Response& response)
+{
+  traj_utils::ObstaclePolicy::Request request;
+  request.set_policy = true;
+  request.policy = value;
+  return obstacle_policy_client_.call(request, response);
+}
+
+void ControlSdk::setYawOverride(bool enabled, double yaw)
+{
+  if (enabled && !std::isfinite(yaw)) throw std::invalid_argument("Yaw override must be finite when enabled");
+  traj_utils::YawOverride msg;
+  msg.enabled = enabled;
+  msg.yaw = enabled ? yaw : 0.0;
   yaw_pub_.publish(msg);
 }
 
@@ -200,6 +248,8 @@ void ControlSdk::odometryCallback(const nav_msgs::Odometry::ConstPtr& msg)
 
 void ControlSdk::navigationOdometryCallback(const nav_msgs::Odometry::ConstPtr& msg)
 {
+  if (!have_navigation_odometry_ || msg->header.stamp > navigation_odometry_.header.stamp)
+    navigation_progress_ = ros::SteadyTime::now();
   navigation_odometry_ = *msg;
   have_navigation_odometry_ = validNavigationOdometry(*msg, world_frame_);
   notifyUpdate();

@@ -1,11 +1,12 @@
 # Spikive-Control-SDK
 
-ROS1 Noetic SDK，负责已有命令转发、状态监视和数据整理。当前版本 **1.8.0**，包含 Goto/Return 规划速度上限与 Goto 终点 yaw 控制；飞行消息沿用 [V1.4 规范](docs/specs/ROS接口规范V1.4.pdf) 和 [阶段附件](docs/specs/接口优先级V1.1_20261102.pdf)，提供一阶段接口、二阶段 1～4 项，并保留 Land。
+ROS1 Noetic SDK，负责已有命令转发、状态监视和数据整理。当前版本 **1.8.0**，包含 Goto/Return 规划速度服务与 Goto 移动前 yaw 覆盖，支持指定航向侧飞。Goto Feedback 增加 reason，原生 Action 客户端需同步重编译，提供一阶段接口、二阶段 1～4 项，并保留 Land。接口依据见 [V1.4 规范](docs/specs/ROS接口规范V1.4.pdf) 和 [阶段附件](docs/specs/接口优先级V1.1_20261102.pdf)。
 
 | 节点 | 功能 | 对应后端 |
 | --- | --- | --- |
 | `node_manager.py` | 整套与单项启停、依赖就绪检查、进程回收和状态上报 | 机型 YAML 中配置的启动项 |
 | `spikive_flight_node` | Takeoff / Goto / Return / Land、Emergency、FlightState | Planner、FlightManager、px4ctrl、MAVROS 状态 |
+| `spikive_obstacle_node` | 到点阈值、障碍净距、避障策略与障碍事件 | px4ctrl 与 Planner |
 | `spikive_localization_node` | LoadMap、Relocalize、定位状态 | SLAM global_match |
 | `spikive_map_record_node` | 独立 rosbag 录制；命令行指定 topics，停止后保存 | SDK 管理的 ROS 原生 Recorder |
 | `spikive_post_process_node` | 读取已关闭 bag 的 registered cloud，全量拼接导出 PCD | SDK 原生 rosbag + PCL |
@@ -16,7 +17,9 @@ ROS1 Noetic SDK，负责已有命令转发、状态监视和数据整理。当�
 roslaunch spikive_control_sdk spikive_control_sdk.launch drone_id:=2
 ```
 
-`drone_id` 默认 1，须与现有后端一致。各节点也可分别用 `flight.launch`、`localization.launch`、`map_record.launch`、`post_process.launch`、`data_mapping.launch`、`status.launch` 启动；总 launch 支持 `enable_<模块>:=false`。Manager 默认关闭。原机载入口切换到 SDK Manager 时，使用 `enable_manager:=true` 并移除原 `astro_manager` 启动命令。
+`drone_id` 默认 1，须与现有后端一致。各节点也可分别用 `flight.launch`、`localization.launch`、`map_record.launch`、`post_process.launch`、`data_mapping.launch`、`status.launch`、`obstacle.launch` 启动；总 launch 支持 `enable_<模块>:=false`。Manager 默认关闭。原机载入口切换到 SDK Manager 时，使用 `enable_manager:=true` 并移除原 `astro_manager` 启动命令。
+
+当前 Goto 到点规则、客户端升级和避障服务调用见 [Goto 与避障接口](docs/README_Goto与避障.md)。
 
 ### 健康与版本状态
 
@@ -82,10 +85,12 @@ rosservice call /drone_2_manage_launch "{launch_name: 'Planner', operation: 2}"
 - [中文开发逻辑与模块对应](docs/开发逻辑.md)
 - [定位流程与坐标定义](docs/README_定位与点云加载.md)
 - [数据映射与可视化点云配置](docs/README_数据映射.md)
-- [新版 Planner 速度与终点航向接入](docs/README_速度与航向.md)
+- [新版 Planner 运行时调速与偏航覆盖](docs/README_速度与航向.md)
 - [开发 Skill](skills/spikive-control-sdk/SKILL.md)；[V1.2 历史评审](docs/ROS接口规范V1.2_第3章评审.md)
 
-**控制边界**：按用户确认，只修改 SDK。`target_altitude=0` 使用原生起飞高度，正的非零高度仍返回 20。新版后端支持 Goto/Return 的正 `speed`（规划上限，持续生效）及 Goto `yaw_enable=true`（到点后一次航向调整）；接口缺失返回 20。`speed<=0` 沿用当前上限。`timeout>0` 生效，0 不限时；超时/取消只结束跟踪，不撤回速度或 yaw 控制。
+`target_altitude=0` 使用原生起飞高度，正的非零高度返回 20。Goto/Return 的正 `speed` 通过 `traj_utils/PlanningSpeed` 设置持续生效的规划上限，`speed<=0` 沿用当前上限。Goto 在移动前通过 `traj_utils/YawOverride` 设置或显式关闭偏航覆盖，成功依据为下发后控制器 reached 的 false→true，实际航向完成情况尚未确认。接口缺失返回 20。`timeout>0` 生效，0 不限时，服务等待包含在时限内。取消或超时会结束跟踪，后端保留已收到的速度和 yaw 设置。
+
+编译需要提供新版 `traj_utils` 的 `PlanningSpeed.srv` 与 `YawOverride.msg`。速度服务配置为 `services/planning_speed`，偏航话题为 `topics/yaw_override`，默认按 drone_id 生成。
 
 **坐标与数据**：初值/Goto 使用原生 world，导航里程计保持 world/body；既有匹配结果 map→world 保留。数据映射保留 Header（含 seq）、协方差、twist、点字段及源采样时间；不补算、不换轴。上报随源消息触发，负载过高时仍受 ROS 队列约束。
 

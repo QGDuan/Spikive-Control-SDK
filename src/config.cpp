@@ -16,10 +16,14 @@ Config Config::forDrone(int drone_id)
   config.drone_id = drone_id;
   config.drone_state_topic = "/drone_" + std::to_string(drone_id) + "_state";
   const auto prefix = "/drone_" + std::to_string(drone_id);
+  config.reach_distance_backend = prefix + "_px4ctrl_node/reach_distance";
+  config.obstacle_clearance_backend = prefix + "_ego_planner_node/obstacle_clearance";
+  config.obstacle_policy_backend = prefix + "_ego_planner_node/planning_obstacle_policy";
+  config.obstacle_source = prefix + "_planning/obstacle_event";
+  config.goal_status_topic = prefix + "_planning/goal_status";
   config.trajectory_topic = prefix + "_planning/pos_cmd";
-  config.planning_speed_topic = prefix + "_planning/max_vel";
+  config.planning_speed_service = prefix + "_ego_planner_node/planning_speed";
   config.yaw_override_topic = prefix + "_control/yaw_override";
-  config.yaw_status_topic = prefix + "_control/yaw_override/status";
   config.navigation_odometry_topic = prefix + "_visual_slam/odom";
   config.localization_map_topic = prefix + "_localization_pcl";
   config.initial_pose_topic = prefix + "_initialpose";
@@ -33,6 +37,7 @@ Config Config::load(const ros::NodeHandle& private_nh)
   int drone_id = 1;
   private_nh.param("drone_id", drone_id, drone_id);
   Config config = forDrone(drone_id);
+  private_nh.param("status/stream_timeout_s", config.stream_timeout_s, config.stream_timeout_s);
   private_nh.param("feedback_rate", config.feedback_rate, config.feedback_rate);
   private_nh.param("topics/control", config.control_topic, config.control_topic);
   private_nh.param("topics/goal", config.goal_topic, config.goal_topic);
@@ -50,19 +55,24 @@ Config Config::load(const ros::NodeHandle& private_nh)
   private_nh.param("actions/land", config.land_action, config.land_action);
   private_nh.param("actions/goto", config.goto_action, config.goto_action);
   private_nh.param("actions/return_home", config.return_home_action, config.return_home_action);
-  private_nh.param("goto/arrival_total_dist", config.arrival_total_dist, config.arrival_total_dist);
-  private_nh.param("goto/arrival_horiz_dist", config.arrival_horiz_dist, config.arrival_horiz_dist);
-  private_nh.param("goto/stable_time", config.stable_time, config.stable_time);
   const auto defaults = forDrone(drone_id);
   const auto load_topic = [&private_nh](const std::string& key, std::string& value, const std::string& fallback)
   {
     private_nh.param(key, value, value);
     if (value.empty()) value = fallback;
   };
+  load_topic("obstacle/reach_distance_service", config.reach_distance_service, defaults.reach_distance_service);
+  load_topic("obstacle/reach_distance_backend", config.reach_distance_backend, defaults.reach_distance_backend);
+  load_topic("obstacle/obstacle_clearance_service", config.obstacle_clearance_service, defaults.obstacle_clearance_service);
+  load_topic("obstacle/obstacle_clearance_backend", config.obstacle_clearance_backend, defaults.obstacle_clearance_backend);
+  load_topic("obstacle/obstacle_policy_service", config.obstacle_policy_service, defaults.obstacle_policy_service);
+  load_topic("obstacle/obstacle_policy_backend", config.obstacle_policy_backend, defaults.obstacle_policy_backend);
+  load_topic("obstacle/event_source", config.obstacle_source, defaults.obstacle_source);
+  load_topic("obstacle/event_topic", config.obstacle_topic, defaults.obstacle_topic);
+  load_topic("topics/goal_status", config.goal_status_topic, defaults.goal_status_topic);
   load_topic("topics/trajectory", config.trajectory_topic, defaults.trajectory_topic);
-  load_topic("topics/planning_speed", config.planning_speed_topic, defaults.planning_speed_topic);
+  load_topic("services/planning_speed", config.planning_speed_service, defaults.planning_speed_service);
   load_topic("topics/yaw_override", config.yaw_override_topic, defaults.yaw_override_topic);
-  load_topic("topics/yaw_status", config.yaw_status_topic, defaults.yaw_status_topic);
   private_nh.param("services/emergency", config.emergency_service, config.emergency_service);
   private_nh.param("topics/flight_state", config.flight_state_topic, config.flight_state_topic);
   load_topic("localization/map_topic", config.localization_map_topic, defaults.localization_map_topic);
@@ -86,18 +96,18 @@ void Config::validate() const
   {
     throw std::invalid_argument("drone_id must fit GoalSet.int16: 0..32767");
   }
-  for (double value : {feedback_rate, arrival_total_dist, arrival_horiz_dist, stable_time, map_ack_timeout, localization_status_rate})
+  for (double value : {feedback_rate, stream_timeout_s, map_ack_timeout, localization_status_rate})
   {
     if (!std::isfinite(value) || value <= 0.0)
     {
-      throw std::invalid_argument("Rates, arrival defaults and map acknowledgement timeout must be finite and positive");
+      throw std::invalid_argument("Rates and map acknowledgement timeout must be finite and positive");
     }
   }
   for (const auto* name : {&control_topic, &goal_topic, &drone_state_topic, &mavros_state_topic,
                            &extended_state_topic, &odometry_topic, &navigation_odometry_topic, &altitude_topic,
                            &takeoff_action, &land_action, &goto_action, &return_home_action,
-                           &trajectory_topic, &emergency_service, &flight_state_topic,
-                           &planning_speed_topic, &yaw_override_topic, &yaw_status_topic,
+                           &goal_status_topic, &trajectory_topic, &emergency_service, &flight_state_topic,
+                           &planning_speed_service, &yaw_override_topic,
                            &load_map_service, &relocalize_action,
                            &localization_status_topic, &localization_map_topic, &initial_pose_topic,
                            &match_status_topic, &match_transform_topic, &map_echo_topic})
@@ -115,8 +125,6 @@ void Config::validate() const
   }
   if (localization_map_topic == map_echo_topic || match_status_topic == localization_status_topic)
     throw std::invalid_argument("Localization input and output topics must differ");
-  if (std::set<std::string>{planning_speed_topic, yaw_override_topic, yaw_status_topic}.size() != 3)
-    throw std::invalid_argument("Planning speed and yaw topics must differ");
 }
 
 }  // namespace spikive_control_sdk

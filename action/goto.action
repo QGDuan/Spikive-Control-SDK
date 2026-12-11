@@ -8,7 +8,8 @@ bool success
 uint8 error_code
 string message
 ---
-uint8 state  # 1 NAVIGATING 2 HOLDING 3 DONE
+uint8 state  # 1 NAVIGATING 2 reserved 3 DONE
 float32 distance_total
 float32 distance_horizontal
 float32 current_speed
+string reason

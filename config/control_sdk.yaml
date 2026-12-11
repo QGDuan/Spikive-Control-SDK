@@ -1,15 +1,14 @@
 # 无人机编号由 launch 的 drone_id 参数设置，默认 1。
-# 配置 SDK 通信与到达判据；不设置 px4ctrl 高度/速度；任务 timeout 由各 Action Goal 指定。
+# 配置 SDK 通信与反馈；不设置 px4ctrl 高度/速度；任务 timeout 由各 Action Goal 指定。
 feedback_rate: 10.0
 
 topics:
   control: /control
   goal: /goal_with_id
   trajectory: ""  # /drone_{drone_id}_planning/pos_cmd
-  planning_speed: ""  # /drone_{drone_id}_planning/max_vel，Float64，持续生效的规划速度上限
-  yaw_override: ""  # /drone_{drone_id}_control/yaw_override，Float64，终点绝对航向 rad
-  yaw_status: ""  # /drone_{drone_id}_control/yaw_override/status，String
+  yaw_override: ""  # /drone_{drone_id}_control/yaw_override，traj_utils/YawOverride，移动前设置 ENU 绝对航向 rad
   flight_state: /nav/status/flight_state
+  goal_status: ""  # /drone_{drone_id}_planning/goal_status
   drone_state: ""  # 留空时使用 /drone_{drone_id}_state
   mavros_state: /mavros/state
   extended_state: /mavros/extended_state
@@ -40,12 +39,6 @@ actions:
   goto: /nav/flight/goto
   return_home: /nav/flight/return_home
 
-# V1.4 的到达判据保留在 SDK 配置；不写入 Planner/px4ctrl 参数。
-goto:
-  arrival_total_dist: 0.30
-  arrival_horiz_dist: 0.25
-  stable_time: 1.0
-
 # Spikive-SLAM main 的现有话题；空值按 drone_id 自动生成。
 localization:
   map_topic: ""
@@ -59,7 +52,18 @@ localization:
   status_rate: 10.0
   map_ack_timeout: 5.0  # 仅服务确认等待；重定位算法超时沿用 SLAM 后端。
 
+obstacle:
+  reach_distance_service: /nav/config/reach_distance
+  reach_distance_backend: ""  # /drone_{drone_id}_px4ctrl_node/reach_distance
+  obstacle_clearance_service: /nav/config/obstacle_clearance
+  obstacle_clearance_backend: ""  # /drone_{drone_id}_ego_planner_node/obstacle_clearance
+  obstacle_policy_service: /nav/config/obstacle_policy
+  obstacle_policy_backend: ""  # /drone_{drone_id}_ego_planner_node/planning_obstacle_policy
+  event_source: ""  # /drone_{drone_id}_planning/obstacle_event
+  event_topic: /nav/data/obstacle
+
 services:
+  planning_speed: ""  # /drone_{drone_id}_ego_planner_node/planning_speed，traj_utils/PlanningSpeed
   emergency: /nav/safety/emergency
 
 # SDK 独立录包。Goal.topics 非空时覆盖配置。
@@ -69,10 +73,14 @@ record:
   split_enabled: false
   split_size_mib: 500
   topics:
+    - /livox/lidar
+    - /livox/imu
     - /rslidar_imu_data
     - /rslidar_points
     - /cloud_registered_body
     - /Odometry
+    - /lio/inertial_state
+    - /lio/lidar_in_body
     - /clock
     - /control
     - /diagnostics
@@ -118,6 +126,9 @@ record:
     - /mavros/altitude
     - /mavros/battery
     - /mavros/companion_process/status
+    - /mavros/imu/data
+    - /mavros/imu/data_raw
+    - /mavros/imu/mag
     - /mavros/local_position/odom
     - /mavros/odometry/in
     - /mavros/param/param_value

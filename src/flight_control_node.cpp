@@ -9,9 +9,13 @@
 #include <spikive_control_sdk/takeoffAction.h>
 
 #include <actionlib/server/action_server.h>
+#include <traj_utils/GoalStatus.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <memory>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -27,9 +31,15 @@ namespace
 enum class Task { NONE, TAKEOFF, LAND, GOTO, RETURN_HOME };
 enum TakeoffPhase : std::uint8_t { PRECHECK = 1, CLIMBING = 2, DONE = 3 };
 enum LandPhase : std::uint8_t { DESCENDING = 1, TOUCHDOWN = 2, DISARMED = 3 };
-enum GotoState : std::uint8_t { NAVIGATING = 1, HOLDING = 2, GOTO_DONE = 3 };
+enum GotoState : std::uint8_t { NAVIGATING = 1, GOTO_DONE = 3 };
 enum ReturnPhase : std::uint8_t { RETURNING = 1, RETURN_DONE = 2 };
-enum class YawTracking { WAIT_POSITION, WAIT_PENDING, WAIT_TURNING, WAIT_DONE, DONE };
+// 工作线程只访问独立结果对象和 ServiceClient；Action/SDK 状态留在 ROS 回调线程。
+struct SpeedCall
+{
+  traj_utils::PlanningSpeed service;
+  bool transported{false};
+  std::atomic<bool> done{false};
+};
 }  // namespace
 
 // Action 适配器：检查请求 → 转发一次命令 → 监视状态并回传结果。
@@ -70,6 +80,7 @@ public:
     {
       throw std::invalid_argument("Flight actions resolve to the same ROS name");
     }
+    goal_status_sub_ = nh.subscribe(config.goal_status_topic, 10, &FlightControlNode::onGoalStatus, this);
     sdk_.setUpdateCallback([this]() { onStateUpdate(); });
     feedback_timer_ = nh.createWallTimer(ros::WallDuration(1.0 / config.feedback_rate),
                                         &FlightControlNode::onTimer, this);
@@ -227,14 +238,14 @@ private:
       rejectReturn(goal, ERR_PARAM_INVALID, "speed and timeout must be finite; timeout must be nonnegative");
       return;
     }
-    if (request->speed > 0 && !sdk_.hasSpeedSubscriber())
+    if (request->speed > 0 && !sdk_.hasPlanningSpeedService())
     {
-      rejectReturn(goal, ERR_NOT_SUPPORTED, "Planning speed topic has no subscriber; require the new Planner or use speed<=0");
+      rejectReturn(goal, ERR_NOT_SUPPORTED, "PlanningSpeed service unavailable; require the current Planner or use speed<=0");
       return;
     }
-    if (active_task_ != Task::NONE)
+    if (active_task_ != Task::NONE || speed_call_)
     {
-      rejectReturn(goal, ERR_BUSY, "A flight action is already active");
+      rejectReturn(goal, ERR_BUSY, "A flight action or PlanningSpeed request is still active");
       return;
     }
     if (!ready() || !sdk_.hasGoalSubscriber())
@@ -262,20 +273,19 @@ private:
     return_feedback_.distance_to_home = std::numeric_limits<float>::quiet_NaN();
     return_goal_sequence_ = sdk_.goalSequence();
     return_goal_.setAccepted("Tracking native return; home remains backend-defined");
-    if (request->speed > 0) sdk_.setPlanningSpeed(request->speed);
-    command_stamp_ = sdk_.returnHome();
     deadline_.start(request->timeout);
     active_task_ = Task::RETURN_HOME;
+    command_stamp_ = ros::Time::now();
+    prepareMovement(request->speed);
     publishFeedback();
-    ROS_INFO("Published cmd=3; waiting for post-command returned=false then a newer returned=true; no automatic landing");
   }
 
   void onGoto(GotoGoal goal)
   {
     const auto request = goal.getGoal();
-    if (active_task_ != Task::NONE)
+    if (active_task_ != Task::NONE || speed_call_)
     {
-      rejectGoto(goal, ERR_BUSY, "A flight action is already active");
+      rejectGoto(goal, ERR_BUSY, "A flight action or PlanningSpeed request is still active");
       return;
     }
     for (float value : {request->position[0], request->position[1], request->position[2],
@@ -292,9 +302,9 @@ private:
       rejectGoto(goal, ERR_PARAM_INVALID, "timeout must be nonnegative");
       return;
     }
-    if ((request->speed > 0 && !sdk_.hasSpeedSubscriber()) || (request->yaw_enable && !sdk_.hasYawBackend()))
+    if ((request->speed > 0 && !sdk_.hasPlanningSpeedService()) || !sdk_.hasYawBackend())
     {
-      rejectGoto(goal, ERR_NOT_SUPPORTED, "Requested speed/yaw requires the new Planner/px4ctrl topics and yaw status");
+      rejectGoto(goal, ERR_NOT_SUPPORTED, "Require a YawOverride subscriber for enable/disable and PlanningSpeed service for positive speed");
       return;
     }
     if (!ready() || !sdk_.hasGoalSubscriber())
@@ -308,7 +318,7 @@ private:
       rejectGoto(goal, ERR_NOT_TAKEOFF, "Goto requires MAVROS IN_AIR; takeoff/landing transitions are not ready");
       return;
     }
-    if (!sdk_.hasNavigationOdometry())
+    if (!sdk_.hasFreshNavigationOdometry(config_.stream_timeout_s))
     {
       rejectGoto(goal, ERR_POSE_INVALID, "Require stamped navigation odometry with finite xyz on " +
                  config_.navigation_odometry_topic + " in frame " + config_.world_frame);
@@ -323,30 +333,99 @@ private:
     }
     goto_goal_ = goal;
     goto_target_ = target;
-    arrival_total_dist_ = config_.arrival_total_dist;
-    arrival_horiz_dist_ = config_.arrival_horiz_dist;
-    stable_time_ = config_.stable_time;
     goto_sent_ = false;
     yaw_enabled_ = request->yaw_enable;
     requested_yaw_ = request->yaw;
-    yaw_tracking_ = YawTracking::WAIT_POSITION;
-    stable_since_ = ros::Time();
-    last_observation_ = ros::Time();
     goto_feedback_ = gotoFeedback();
     goto_feedback_.state = NAVIGATING;
-    ROS_INFO("Goto native xyz=(%g,%g,%g), total<=%g m, horizontal<=%g m, stable=%g s; "
-             "planning speed=%g; tracking timeout=%g",
-             target[0], target[1], target[2], arrival_total_dist_, arrival_horiz_dist_, stable_time_,
-             request->speed, request->timeout);
+    goto_feedback_.reason = "PREPARING_GOAL";
     goto_goal_.setAccepted("Tracking native planner goto");
     deadline_.start(request->timeout);
     active_task_ = Task::GOTO;
-    if (request->speed > 0) sdk_.setPlanningSpeed(request->speed);
+    command_stamp_ = ros::Time::now();
+    prepareMovement(request->speed);
+    publishFeedback();
+  }
+
+  void prepareMovement(double speed)
+  {
+    preparing_movement_ = true;
+    if (speed <= 0)
+    {
+      startMovement();
+      return;
+    }
+    speed_call_ = std::make_shared<SpeedCall>();
+    speed_call_->service.request.set_speed = true;
+    speed_call_->service.request.max_speed = speed;
+    const auto call = speed_call_;
+    auto client = sdk_.planningSpeedClient();
+    try
+    {
+      // ROS1 同步服务没有逐调用超时。独立且至多一个在途请求，避免阻塞取消/紧急服务。
+      // 不捕获节点；晚到结果只由主线程检查，取消后的服务可能仍改变后端上限。
+      std::thread([call, client]() mutable
+      {
+        try { call->transported = client.call(call->service); }
+        catch (const std::exception& error) { ROS_ERROR_STREAM("PlanningSpeed call failed: " << error.what()); }
+        call->done.store(true);
+      }).detach();
+    }
+    catch (const std::exception& error)
+    {
+      speed_call_.reset();
+      abortActive(ERR_INTERNAL, std::string("Cannot start PlanningSpeed request: ") + error.what());
+    }
+  }
+
+  void pollPlanningSpeed()
+  {
+    if (!speed_call_ || !speed_call_->done.load()) return;
+    const auto call = speed_call_;
+    speed_call_.reset();
+    if (!preparing_movement_ || active_task_ == Task::NONE || expireTask()) return;
+    const auto& response = call->service.response;
+    if (!call->transported || !response.success ||
+        !std::isfinite(response.max_speed) || response.max_speed <= 0 ||
+        !std::isfinite(response.max_acceleration) || response.max_acceleration <= 0 ||
+        !std::isfinite(response.max_jerk) || response.max_jerk <= 0)
+    {
+      abortActive(ERR_PRECHECK_FAILED, "PlanningSpeed failed: " +
+        (call->transported ? response.message : std::string("service transport failed")));
+      return;
+    }
+    ROS_INFO("Planner limits: speed=%g acceleration=%g jerk=%g clamped=%s; %s",
+             response.max_speed, response.max_acceleration, response.max_jerk,
+             response.clamped ? "true" : "false", response.message.c_str());
+    startMovement();
+  }
+
+  void startMovement()
+  {
+    if (expireTask()) return;
+    if (!ready() || !sdk_.hasGoalSubscriber() ||
+        sdk_.extendedState().landed_state != mavros_msgs::ExtendedState::LANDED_STATE_IN_AIR ||
+        (active_task_ == Task::GOTO && (!sdk_.hasFreshNavigationOdometry(config_.stream_timeout_s) || !sdk_.hasYawBackend())) ||
+        (active_task_ == Task::RETURN_HOME && sdk_.droneState().returned))
+    {
+      abortActive(ERR_PRECHECK_FAILED, "Flight conditions changed during planning speed preparation");
+      return;
+    }
+    preparing_movement_ = false;
+    if (active_task_ == Task::RETURN_HOME)
+    {
+      return_goal_sequence_ = sdk_.goalSequence();
+      command_stamp_ = sdk_.returnHome();
+      ROS_INFO("Published cmd=3; waiting for post-command returned=false then returned=true");
+      return;
+    }
+    // 侧飞需要先发送完整偏航设置；false 显式清除之前持续生效的覆盖。
+    // 不同 topic 无端到端 ACK，发布顺序不证明实际航向已达到。
+    sdk_.setYawOverride(yaw_enabled_, requested_yaw_);
     command_stamp_ = sdk_.resume();
     goto_dispatch_timer_.stop();
     goto_dispatch_timer_.setPeriod(ros::WallDuration(0.2));
     goto_dispatch_timer_.start();
-    publishFeedback();
   }
 
   void dispatchGoto(const ros::WallTimerEvent&)
@@ -355,7 +434,7 @@ private:
     {
       return;
     }
-    if (!ready() || !sdk_.hasGoalSubscriber() || !sdk_.hasNavigationOdometry() ||
+    if (!ready() || !sdk_.hasGoalSubscriber() || !sdk_.hasFreshNavigationOdometry(config_.stream_timeout_s) || !sdk_.hasYawBackend() ||
         sdk_.extendedState().landed_state != mavros_msgs::ExtendedState::LANDED_STATE_IN_AIR)
     {
       goto_goal_.setAborted(makeResult<gotoResult>(false, ERR_PRECHECK_FAILED,
@@ -363,10 +442,13 @@ private:
       active_task_ = Task::NONE;
       return;
     }
-    goto_dispatch_goal_sequence_ = sdk_.goalSequence();
     command_stamp_ = sdk_.goTo(goto_target_[0], goto_target_[1], goto_target_[2]);
     goto_sent_ = true;
-    ROS_INFO("Published GoalSet; waiting for newer reached and odometry satisfying arrival thresholds");
+    last_reached_stamp_ = command_stamp_;
+    last_goal_status_stamp_ = command_stamp_;
+    saw_reached_reset_ = false;
+    planner_reason_.clear();
+    goto_feedback_.reason = "WAITING_FOR_REACHED_RESET";
   }
 
   void onStateUpdate()
@@ -380,6 +462,7 @@ private:
       abortActive(ERR_CANCELLED, "Tracking ended after an external control command");
       return;
     }
+    if (preparing_movement_) return;
     if (active_task_ == Task::TAKEOFF)
     {
       updateTakeoff();
@@ -487,7 +570,7 @@ private:
     goto_feedback_.distance_total = unknown;
     goto_feedback_.distance_horizontal = unknown;
     const auto& odom = sdk_.navigationOdometry();
-    if (sdk_.hasNavigationOdometry())
+    if (sdk_.hasFreshNavigationOdometry(config_.stream_timeout_s))
     {
       const double dx = goto_target_[0] - odom.pose.pose.position.x;
       const double dy = goto_target_[1] - odom.pose.pose.position.y;
@@ -502,102 +585,62 @@ private:
       ? static_cast<float>(std::hypot(std::hypot(v.x, v.y), v.z)) : unknown;
   }
 
+  void updateGotoReason()
+  {
+    // A clear occupancy check does not explain a pending arrival or reset.
+    if (!planner_reason_.empty() && planner_reason_ != "GOAL_NOT_MARKED_OCCUPIED")
+      goto_feedback_.reason = planner_reason_;
+    else
+      goto_feedback_.reason = saw_reached_reset_ ? "WAITING_FOR_REACHED" : "WAITING_FOR_REACHED_RESET";
+  }
+
   void updateGoto()
   {
     if (!goto_sent_)
     {
       return;
     }
-    if (!updateYawTracking()) return;
-    refreshGotoFeedback();
     const auto& state = sdk_.droneState();
-    const auto& odom = sdk_.navigationOdometry();
-    const bool arrived = sdk_.connected() && sdk_.hasNavigationOdometry() &&
-      sdk_.extendedState().landed_state == mavros_msgs::ExtendedState::LANDED_STATE_IN_AIR &&
-      state.header.stamp > command_stamp_ && odom.header.stamp > command_stamp_ &&
-      state.reached && !state.landed &&
-      goto_feedback_.distance_total <= arrival_total_dist_ &&
-      goto_feedback_.distance_horizontal <= arrival_horiz_dist_;
-    if (!arrived)
+    if (state.header.stamp <= last_reached_stamp_) return;
+    last_reached_stamp_ = state.header.stamp;
+    if (!sdk_.connected() || state.landed ||
+        sdk_.extendedState().landed_state != mavros_msgs::ExtendedState::LANDED_STATE_IN_AIR)
     {
-      stable_since_ = ros::Time();
-      last_observation_ = ros::Time();
-      goto_feedback_.state = NAVIGATING;
+      saw_reached_reset_ = false;
+      goto_feedback_.reason = "WAITING_FOR_AIRBORNE_CONTROLLER";
       return;
     }
-    // 同时要求两个数据源的时间推进，定时反馈不能用缓存累计稳定时长。
-    const ros::Time observed = std::min(state.header.stamp, odom.header.stamp);
-    if (stable_since_.isZero() || observed < last_observation_)
+    if (!state.reached) saw_reached_reset_ = true;
+    if (!state.reached || !saw_reached_reset_)
     {
-      stable_since_ = observed;
+      updateGotoReason();
+      return;
     }
-    last_observation_ = observed;
-    goto_feedback_.state = HOLDING;
-    if ((observed - stable_since_).toSec() >= stable_time_)
-    {
-      if (yaw_enabled_ && yaw_tracking_ != YawTracking::DONE)
-      {
-        if (yaw_tracking_ == YawTracking::WAIT_POSITION)
-        {
-          if (!sdk_.hasYawBackend())
-          {
-            abortActive(ERR_PRECHECK_FAILED, "Yaw backend unavailable after positional arrival");
-            return;
-          }
-          if (sdk_.goalSequence() <= goto_dispatch_goal_sequence_ ||
-              !std::equal(goto_target_.begin(), goto_target_.end(), sdk_.observedGoal().goal.begin()))
-          {
-            abortActive(ERR_CANCELLED, "Goto target changed before arrival yaw dispatch");
-            return;
-          }
-          // 最终目标已发送且满足位置到达判据后才发 yaw，避免被 Continue/目标重置清除。
-          // 原生 String 没有请求 ID：只接受发送后新观察到的 pending -> turning -> done。
-          yaw_goal_sequence_ = sdk_.goalSequence();
-          yaw_status_sequence_ = sdk_.yawStatusSequence();
-          yaw_tracking_ = YawTracking::WAIT_PENDING;
-          sdk_.setArrivalYaw(requested_yaw_);
-          ROS_INFO("Goto position reached; sent arrival yaw=%g rad once, waiting for pending/turning/done", requested_yaw_);
-        }
-        return;  // HOLDING，尚未完成航向；不提前返回位置成功。
-      }
-      goto_feedback_.state = GOTO_DONE;
-      publishFeedback();
-      goto_goal_.setSucceeded(makeResult<gotoResult>(true, OK, yaw_enabled_
-        ? "Goto position stable and backend arrival yaw completed"
-        : "Controller reached and goto arrival conditions remained satisfied"));
-      active_task_ = Task::NONE;
-      ROS_INFO("Goto succeeded; final_distance=%g m", goto_feedback_.distance_total);
-    }
+    goto_feedback_.state = GOTO_DONE;
+    goto_feedback_.reason = "REACHED";
+    publishFeedback();
+    goto_goal_.setSucceeded(makeResult<gotoResult>(true, OK, "Controller reports goal reached"));
+    active_task_ = Task::NONE;
   }
 
-  bool updateYawTracking()
+  void onGoalStatus(const traj_utils::GoalStatus::ConstPtr& status)
   {
-    if (!yaw_enabled_ || yaw_tracking_ == YawTracking::WAIT_POSITION) return true;
-    if (sdk_.goalSequence() != yaw_goal_sequence_)
+    if (active_task_ != Task::GOTO || !goto_sent_ || expireTask() ||
+        status->header.stamp <= last_goal_status_stamp_ ||
+        status->header.frame_id != config_.world_frame || status->reason == "NO_ACTIVE_GOAL") return;
+    const std::array<double, 3> point{{status->goal.x, status->goal.y, status->goal.z}};
+    for (std::size_t axis = 0; axis < point.size(); ++axis)
+      if (!std::isfinite(point[axis]) || std::abs(point[axis] - goto_target_[axis]) > 1e-4) return;
+
+    last_goal_status_stamp_ = status->header.stamp;
+    planner_reason_ = status->reason;
+    if (status->goal_unexecutable)
     {
-      abortActive(ERR_CANCELLED, "A new goal superseded the tracked arrival yaw");
-      return false;
+      abortActive(ERR_PRECHECK_FAILED, "Planner reports goal unexecutable: " + planner_reason_);
+      return;
     }
-    if (sdk_.yawStatusSequence() == yaw_status_sequence_) return true;
-    yaw_status_sequence_ = sdk_.yawStatusSequence();
-    const auto& status = sdk_.yawStatus();
-    if (status == "idle")
-    {
-      abortActive(ERR_CANCELLED, "Backend arrival yaw reset/cancelled; no yaw completion reported");
-      return false;
-    }
-    if (yaw_tracking_ == YawTracking::WAIT_PENDING && status == "pending")
-      yaw_tracking_ = YawTracking::WAIT_TURNING;
-    else if (yaw_tracking_ == YawTracking::WAIT_TURNING && status == "turning")
-      yaw_tracking_ = YawTracking::WAIT_DONE;
-    else if (yaw_tracking_ == YawTracking::WAIT_DONE && status == "done")
-      yaw_tracking_ = YawTracking::DONE;
-    else if (status == "pending")
-    {
-      abortActive(ERR_CANCELLED, "Another arrival yaw request superseded this task");
-      return false;
-    }
-    return true;
+    updateGotoReason();
+    publishFeedback();
   }
 
   void cancelTakeoff(TakeoffGoal goal)
@@ -606,6 +649,7 @@ private:
     {
       const std::string message = "Takeoff tracking cancelled; aircraft control is unchanged";
       takeoff_goal_.setCanceled(makeResult<takeoffResult>(false, ERR_CANCELLED, message), message);
+      preparing_movement_ = false;
       active_task_ = Task::NONE;
       ROS_INFO_STREAM(message);
     }
@@ -617,6 +661,7 @@ private:
     {
       const std::string message = "Land tracking cancelled; aircraft control is unchanged";
       land_goal_.setCanceled(makeResult<landResult>(false, ERR_CANCELLED, message), message);
+      preparing_movement_ = false;
       active_task_ = Task::NONE;
       ROS_INFO_STREAM(message);
     }
@@ -629,6 +674,7 @@ private:
       goto_dispatch_timer_.stop();
       const std::string message = "Goto tracking cancelled; previously forwarded aircraft commands are unchanged";
       goto_goal_.setCanceled(makeResult<gotoResult>(false, ERR_CANCELLED, message), message);
+      preparing_movement_ = false;
       active_task_ = Task::NONE;
       ROS_INFO_STREAM(message);
     }
@@ -640,6 +686,7 @@ private:
     {
       const std::string message = "Return tracking cancelled; aircraft control is unchanged";
       return_goal_.setCanceled(makeResult<return_homeResult>(false, ERR_CANCELLED, message), message);
+      preparing_movement_ = false;
       active_task_ = Task::NONE;
       ROS_INFO_STREAM(message);
     }
@@ -672,7 +719,12 @@ private:
     }
   }
 
-  void onTimer(const ros::WallTimerEvent&) { if (!expireTask()) publishFeedback(); }
+  void onTimer(const ros::WallTimerEvent&)
+  {
+    expireTask();
+    pollPlanningSpeed();
+    publishFeedback();
+  }
 
   void refreshReturnFeedback()
   {
@@ -686,6 +738,7 @@ private:
 
   void abortActive(ErrorCode code, const std::string& reason)
   {
+    preparing_movement_ = false;
     goto_dispatch_timer_.stop();
     switch (active_task_)
     {
@@ -744,7 +797,7 @@ private:
     {
       was_airborne_ = true;
       if (command == 2 || active_task_ == Task::LAND) out.state = 7;
-      else if (active_task_ == Task::GOTO) out.state = goto_feedback_.state == HOLDING ? 3 : 4;
+      else if (active_task_ == Task::GOTO) out.state = 4;
       else if (active_task_ == Task::RETURN_HOME) out.state = 6;
       else if (active_task_ == Task::TAKEOFF) out.state = 2;
       else if (state.returned || state.reached || state.tookoff) out.state = 3;
@@ -763,10 +816,10 @@ private:
   ros::Publisher flight_state_pub_;
   ros::WallTimer flight_state_timer_, deadline_timer_;
   std::uint64_t return_goal_sequence_{0};
-  std::uint64_t goto_dispatch_goal_sequence_{0}, yaw_goal_sequence_{0}, yaw_status_sequence_{0};
+  std::shared_ptr<SpeedCall> speed_call_;
+  bool preparing_movement_{false};
   bool yaw_enabled_{false};
   double requested_yaw_{0.0};
-  YawTracking yaw_tracking_{YawTracking::WAIT_POSITION};
   bool was_airborne_{false};
   Config config_;
   ControlSdk sdk_;
@@ -786,12 +839,11 @@ private:
   return_homeFeedback return_feedback_;
   ros::Time return_pending_stamp_;
   std::array<float, 3> goto_target_{};
-  double arrival_total_dist_{0.0};
-  double arrival_horiz_dist_{0.0};
-  double stable_time_{0.0};
+  ros::Subscriber goal_status_sub_;
   bool goto_sent_{false};
-  ros::Time stable_since_;
-  ros::Time last_observation_;
+  bool saw_reached_reset_{false};
+  ros::Time last_reached_stamp_, last_goal_status_stamp_;
+  std::string planner_reason_;
   ros::Time command_stamp_;
   double origin_z_{0.0};
   Task active_task_{Task::NONE};

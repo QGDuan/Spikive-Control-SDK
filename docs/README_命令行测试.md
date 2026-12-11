@@ -48,9 +48,9 @@ rostopic pub -1 /nav/flight/takeoff/goal spikive_control_sdk/takeoffActionGoal '
 rostopic pub -1 /nav/flight/goto/goal spikive_control_sdk/gotoActionGoal '{goal: {position: [1, 0, 1], speed: 0, yaw: 0, yaw_enable: false, timeout: 30}}'
 ```
 
-目标为原生 world 绝对坐标。speed<=0 沿用后端当前规划速度上限。1.4.1 支持新版 Planner 的正 speed 与终点 yaw；缺少对应后端接口才返回 20。
+目标为原生 world 绝对坐标。speed<=0 沿用后端当前规划速度上限。正 speed 调用新版 Planner 的 PlanningSpeed 服务，Goto 的 yaw_enable=false 显式关闭偏航覆盖，缺少对应后端接口返回 20。
 
-新版后端示例（目标按现场替换）：规划上限 1 m/s，到点后朝原生世界轴 +Y，等待位置和航向均完成：
+以下示例设置规划上限 1 m/s，在移动前设置朝向原生世界轴 +Y。目标按现场替换。
 
 ```bash
 rostopic pub -1 /nav/flight/goto/goal spikive_control_sdk/gotoActionGoal '{goal: {position: [1, 0, 1], speed: 1, yaw: 1.5707963, yaw_enable: true, timeout: 60}}'
@@ -61,10 +61,11 @@ rostopic pub -1 /nav/flight/goto/goal spikive_control_sdk/gotoActionGoal '{goal:
 ```bash
 rostopic echo /nav/flight/goto/feedback
 rostopic echo /nav/flight/goto/result
-rostopic echo /drone_2_control/yaw_override/status
+rostopic echo /drone_2_control/yaw_override
+rosservice call /drone_2_ego_planner_node/planning_speed '{set_speed: false, max_speed: 0}'
 ```
 
-到点等待航向期间反馈 state=2；收到本次 pending→turning→done 且位置仍满足判据后才成功。详见 [速度与航向](README_速度与航向.md)。
+目标下发后观察 reached=false→true，成功反馈 state=3；等待原因见 reason。避障配置和事件命令见 [Goto 与避障接口](README_Goto与避障.md)。偏航覆盖先于 Continue 和最终 GoalSet 发布，实际航向完成情况尚未确认。详见 [速度与航向](README_速度与航向.md)。
 
 ```bash
 rostopic pub -1 /nav/flight/return_home/goal spikive_control_sdk/return_homeActionGoal '{goal: {speed: 0, timeout: 30}}'

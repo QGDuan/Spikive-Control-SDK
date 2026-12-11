@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.0.2)
 project(spikive_control_sdk)
 
 find_package(catkin REQUIRED COMPONENTS actionlib actionlib_msgs controller_msgs geometry_msgs livox_ros_driver2
-  mavros_msgs message_generation nav_msgs quadrotor_msgs pcl_conversions sensor_msgs rosbag roscpp std_msgs)
+  mavros_msgs message_generation nav_msgs quadrotor_msgs pcl_conversions sensor_msgs rosbag roscpp std_msgs traj_utils)
 find_package(PCL REQUIRED COMPONENTS io)
 find_package(OpenSSL REQUIRED)
 find_package(Boost REQUIRED COMPONENTS filesystem system)
@@ -15,7 +15,7 @@ generate_messages(DEPENDENCIES actionlib_msgs std_msgs geometry_msgs)
 catkin_package(INCLUDE_DIRS include
   LIBRARIES ${PROJECT_NAME} spikive_localization_sdk spikive_record_io spikive_post_process_io
   CATKIN_DEPENDS actionlib actionlib_msgs controller_msgs livox_ros_driver2 mavros_msgs message_runtime nav_msgs
-                 quadrotor_msgs rosbag roscpp std_msgs geometry_msgs sensor_msgs pcl_conversions)
+                 quadrotor_msgs rosbag roscpp std_msgs geometry_msgs sensor_msgs pcl_conversions traj_utils)
 
 function(sdk_target target)
   target_compile_features(${target} PUBLIC cxx_std_14)
@@ -39,9 +39,12 @@ sdk_target(spikive_post_process_io)
 target_include_directories(spikive_post_process_io SYSTEM PRIVATE ${PCL_INCLUDE_DIRS})
 target_link_libraries(spikive_post_process_io ${catkin_LIBRARIES} ${Boost_LIBRARIES} ${PCL_LIBRARIES})
 
+add_executable(spikive_obstacle_node src/obstacle_node.cpp)
+sdk_target(spikive_obstacle_node)
+target_link_libraries(spikive_obstacle_node ${PROJECT_NAME} ${catkin_LIBRARIES})
 add_executable(spikive_flight_node src/flight_control_node.cpp)
 sdk_target(spikive_flight_node)
-target_link_libraries(spikive_flight_node ${PROJECT_NAME})
+target_link_libraries(spikive_flight_node ${PROJECT_NAME} Threads::Threads)
 add_executable(spikive_localization_node src/localization_node.cpp)
 sdk_target(spikive_localization_node)
 target_link_libraries(spikive_localization_node spikive_localization_sdk)
@@ -60,7 +63,7 @@ target_compile_definitions(spikive_status_node PRIVATE SPIKIVE_SDK_VERSION="${${
 target_link_libraries(spikive_status_node ${PROJECT_NAME} OpenSSL::Crypto Threads::Threads)
 
 install(TARGETS ${PROJECT_NAME} spikive_localization_sdk spikive_record_io spikive_post_process_io
-  spikive_flight_node spikive_localization_node spikive_map_record_node spikive_post_process_node
+  spikive_obstacle_node spikive_flight_node spikive_localization_node spikive_map_record_node spikive_post_process_node
   spikive_data_mapping_node spikive_status_node
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}

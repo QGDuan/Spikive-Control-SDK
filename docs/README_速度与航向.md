@@ -1,102 +1,112 @@
-# v1.5：SDK → Planner 速度与终点航向
+# SDK → Planner 运行时调速与偏航覆盖
 
-v1.5.0 发布包含以下速度/yaw 功能（于 1.4.1 接入）；运行消息定义不变。安装见 [v1.5 安装说明](README_V1.5_安装.md)。
-
-2026-11-11。只修改 Control SDK；以用户提供的 `src(1).zip` 与 `README (1).md` 的速度/yaw 接口为依据，不替换 Planner。包校验 SHA256：`28779bfbc0ea9d0c4a8e151e4a5fa7bb15160625716daeb5d1472fd99177ece4`。
+当前 SDK 使用 `traj_utils/PlanningSpeed` 和 `traj_utils/YawOverride`，编译工作区需要提供含这两个定义的新版 `traj_utils`。Goto Feedback 新增 reason。
 
 ## 字段映射
 
 | SDK 请求 | 后端接口 | 行为 |
 | --- | --- | --- |
-| Goto / Return：speed>0 | `/drone_{id}_planning/max_vel` · Float64 | 发布一次，单位 m/s；后端持续生效的规划上限，不是瞬时固定速度 |
-| speed<=0 | 不发布 | 沿用当前上限，包括之前任务设定的值 |
-| Goto：yaw_enable=true | `/drone_{id}_control/yaw_override` · Float64 | 位置稳定到达后发布一次 yaw，单位 rad，原生世界轴绝对航向 |
-| Goto 航向确认 | `/drone_{id}_control/yaw_override/status` · String | 新 pending→turning→done；与位置判据共同决定成功 |
-| yaw_enable=false | 不发布 yaw | 沿用原有位置到达逻辑 |
+| Goto / Return 的 speed>0 | `/drone_{id}_ego_planner_node/planning_speed`，`traj_utils/PlanningSpeed` | 设置持续生效的规划速度上限，单位 m/s，检查服务响应后继续派发移动命令 |
+| speed<=0 | 沿用当前规划上限 | 直接进入移动准备 |
+| Goto 的 yaw_enable=true | `/drone_{id}_control/yaw_override`，`traj_utils/YawOverride` | 移动前发布 `{enabled: true, yaw: 请求值}`，在飞行过程中保持指定绝对航向，用于侧飞 |
+| Goto 的 yaw_enable=false | 同一偏航话题 | 移动前显式发布 `{enabled: false, yaw: 0}`，交还给 Planner 的新鲜轨迹航向 |
+| Return | FlightManager 的 cmd=3 | 仅设置可选速度，沿用后端当前航向策略 |
 
-消息字段、顺序、MD5 不变。Takeoff 高度输入及 Land 行为不在本次扩展范围。Return 没有 yaw 字段。
-
-源码依据（相对新版包的 `src/planner/`）：`plan_manage/src/ego_replan_fsm.cpp` 的 `maxVelocityCallback` / `applyPendingMaxVelocity`，以及 `drone_control/src/px4ctrl.cpp` 的 `yaw_override_cb` / `update_yaw_override` / `target_cb`。话题名称由对应 launch remap。
+Yaw 为 Planner 本地 ENU 绝对弧度，0 朝 +X，π/2 朝 +Y。SDK 原样转发角度，后端执行归一化和角速度控制。导航目标与里程计使用现有 world，坐标对齐由原系统负责。
 
 ## 执行顺序
 
 ```mermaid
 flowchart TD
-  A[请求校验及后端接口检查] --> B[正 speed 转规划速度上限]
-  B --> C[Goto: Continue → 0.2 秒 → 最终目标]
-  B --> R[Return: cmd=3 → 原有返航跟踪]
-  C --> D[新 reached 与 world 距离满足稳定时间]
-  D -->|不启用 yaw| F[成功]
-  D -->|启用 yaw| E[发布一次 yaw → 新 pending → turning → done]
-  E -->|位置条件也满足| F
+  A[校验请求和飞行条件] --> B{speed 大于 0}
+  B -->|是| C[异步调用 PlanningSpeed]
+  C --> D{传输和业务成功且返回上限有效}
+  D -->|否| E[Action 失败 error12]
+  D -->|是| F[再次检查飞行条件]
+  B -->|否| F
+  F --> G{任务类型}
+  G -->|Goto| H[发布 YawOverride 启用或关闭]
+  H --> I[Continue cmd4]
+  I --> J[等待 0.2 秒后发送 GoalSet]
+  J --> K[控制器在下发后依次报告 reached=false 和 true]
+  K --> L[Goto 位置到达成功]
+  G -->|Return| M[cmd3 与原有返航跟踪]
 ```
 
-Goto 等待航向时使用已有 state=2 HOLDING，不增加新枚举；/nav/status/flight_state 也沿用位置保持含义，不代表 yaw 已完成。Result 成功才表示本次位置和航向都完成。
+偏航发布先于 Continue 和最终目标。跨话题发布只有本地调用顺序，后端缺少偏航接收和执行 ACK。0.2 秒沿用既有 Continue/目标协议。Goto 成功表示控制器报告位置到达，实际航向需单独观察。
 
-后端用 MAVROS 里程计的实际 yaw 执行转向，0 朝原生 +X、π/2 朝 +Y；SDK 不换轴、不做 NED 转换。沿用既有 world 与 MAVROS 本地航向的对齐前提；SDK 不建立新坐标系。后端自行处理角度归一化、短角差、RC 自动档、OFFBOARD、解锁及稳定/速度条件。
+## 速度服务
 
-## 完成、错误与边界
+请求字段为 `bool set_speed` 和 `float64 max_speed`。查询用 `set_speed=false`。设置时后端将有限值限幅到 [0.2, 5.0] m/s，并按相对启动速度的比例调整最大加速度和 jerk。新上限从下一轮规划起使用，重启 Planner 后读取启动配置。
 
-- 正 speed 在所有准入通过后、控制命令前发布；跨话题接收不具备原子顺序，也没有调速 ACK。后端可在飞行中应用新上限，不保证瞬时降速。
-- 正 speed 缺订阅者，或启用 yaw 缺命令订阅者/状态发布者/已知状态，拒绝 20；非有限值拒绝 19。旧后端仍可使用 speed<=0、yaw_enable=false。
-- 位置达标前不发 yaw，避免 Continue/最终目标清除尚未执行的请求。发送后只认可新状态序列，忽略缓存或直接到来的 done。
-- yaw 发出后收到 idle，或观察到本机另一条有效 GoalSet（含相同坐标），以 ABORTED/error_code=3 结束；首次 pending 之后再次收到 pending，也按另一条 yaw 请求覆盖处理。
-- timeout 包含规划、飞行、到点稳定和航向调整的总跟踪时间；到期 error_code=2。取消仍只结束 Action 跟踪，可能已转发的速度/yaw 不撤回，也不另外发 /control。
-- 后端 yaw 状态 latched 且无时间戳/请求 ID；新序列只能排除缓存直接成功，不能证明与并发外部命令的严格归属。建议该机目标、速度、yaw 由单一业务入口管理。
-- 速度不会在成功、取消或超时后恢复。需另一个速度时，在下次 Goto/Return 明确给正值；不要将 0 发给后端当停车指令。
+响应包含 `success`、`clamped`、`message`、`max_speed`、`max_acceleration`、`max_jerk`。SDK 保留后端实际返回值，并在 Action 日志记录生效上限和限幅说明。服务传输失败、业务失败或返回非有限/非正上限，Action 以 error_code=12 结束。
 
-## 配置与最简测试
+飞行回调使用独立工作线程调用服务，普通 ROS 状态和 Action 回调保持单线程。timeout 从接受任务起计时，包含服务等待，0 表示不限时。等待期间可以处理取消、超时及 Emergency。
 
-[control_sdk.yaml](../config/control_sdk.yaml) 的 `topics/planning_speed`、`topics/yaw_override`、`topics/yaw_status` 留空按 drone_id 生成；部署后端须已具备这些接口。
+ROS1 已提交的服务调用可能在 Action 结束后继续执行，后端速度上限也可能随晚到请求改变。SDK 会丢弃已结束任务的响应。每个飞行节点最多保留一个在途速度请求，在它返回前，后续 Goto/Return 返回忙 error_code=21。Takeoff/Land 按现有飞行任务槽准入。
+
+## C++ 调用
+
+`ControlSdk` 提供以下方法，速度方法为同步调用，调用方需要自行安排执行线程。
+
+```cpp
+traj_utils::PlanningSpeed::Response response;
+const bool transported = sdk.queryPlanningSpeed(response);
+// transported 为传输结果，response.success 为 Planner 业务结果。
+sdk.setPlanningSpeed(1.5, response);
+sdk.setYawOverride(true, 1.5707963);
+sdk.setYawOverride(false, 0.0);
+```
+
+`setPlanningSpeed` 要求有限正值，其他值抛出 `std::invalid_argument`。`setYawOverride` 启用时要求有限角度，关闭时发送 yaw=0。
+
+## 状态与边界
+
+- 正 speed 需要速度服务，所有 Goto 均需要 YawOverride 订阅者，缺接口返回 error_code=20。参数非法返回 19。
+- Goto 使用下发后的 reached=false→true。反馈 state=1 表示跟踪，state=3 表示到达。参见 [Goto 与避障接口](README_Goto与避障.md)。
+- 偏航覆盖持续生效，下一次 Goto 的 yaw_enable=false 会显式关闭。Goto 成功、取消和超时后，已发送的覆盖与规划速度继续由后端保留。
+- 取消和超时结束 Action 跟踪，并撤销尚未触发的延时 GoalSet。已发送的控制命令由原后端继续处理。
+- Return 目标归 FlightManager，成功后按现有业务流程安排后续操作。Return 继承当前偏航策略。
+- 控制器受自动档、RC、OFFBOARD、解锁和反馈有效性等条件约束。实际侧飞和朝向效果需要通过里程计或实机验收。
+
+## 配置与命令行
+
+配置采用 `services/planning_speed` 和 `topics/yaw_override`，空字符串按 drone_id 生成默认名称。详见 [control_sdk.yaml](../config/control_sdk.yaml)。
 
 ```bash
 roslaunch spikive_control_sdk spikive_control_sdk.launch drone_id:=2
+rosservice call /drone_2_ego_planner_node/planning_speed '{set_speed: false, max_speed: 0}'
 ```
 
-飞机已起飞、目标确认可达后，请求速度上限 1 m/s、到点转向 +Y（替换实际 world 目标）：
+飞机已起飞且目标确认可达后，按实际 world 目标填写请求。以下 Goto 设置速度上限 1 m/s，并在移动前设置朝向 +Y。
 
 ```bash
 rostopic pub -1 /nav/flight/goto/goal spikive_control_sdk/gotoActionGoal '{goal: {position: [1, 0, 1], speed: 1, yaw: 1.5707963, yaw_enable: true, timeout: 60}}'
 ```
 
-在其他终端预先监控：
+分别在其他终端监控 Action、覆盖命令和实际姿态。
 
 ```bash
 rostopic echo /nav/flight/goto/feedback
 rostopic echo /nav/flight/goto/result
-rostopic echo /drone_2_control/yaw_override/status
+rostopic echo /drone_2_control/yaw_override
+rostopic echo /mavros/local_position/odom/pose/pose/orientation
 ```
 
-返航使用规划上限 0.8 m/s：
+返航设置规划上限 0.8 m/s。
 
 ```bash
 rostopic pub -1 /nav/flight/return_home/goal spikive_control_sdk/return_homeActionGoal '{goal: {speed: 0.8, timeout: 60}}'
 ```
 
-只读查看新 Planner 当前接受的速度值（SDK 不写这些参数）：
+## 本地验证
 
-```bash
-rosparam get /drone_2_ego_planner_node/manager/max_vel
-rosparam get /drone_2_ego_planner_node/optimization/max_vel
-```
+`sdk_integration.test` 使用真实 `traj_utils` 消息定义与隔离假后端，覆盖速度响应、限幅、失败、延迟、取消、超时、Emergency，以及移动前偏航启用/关闭和位置到达。
 
-应同时记录 SDK Result、控制器状态和实际航向；位置 reached 本身不能证明 yaw 已完成。
-
-## 验证记录（2026-11-11）
-
-| 检查 | 结果 |
-| --- | --- |
-| Noetic / MAVROS 容器编译、安装 SDK 及消息依赖 | 通过 |
-| SDK 原有测试与新增速度/yaw 场景 | 全部通过；catkin 汇总 66 项、0 失败（含测试包装计数） |
-| 新版 Planner / px4ctrl 编译及原包回归脚本 | 通过；动态降速/提速、非法速度、一次转向、下一目标重置及取消 |
-| SDK → 实际新版 px4ctrl 联调 | 通过；到点后转向成功、历史 done 隔离、RC 切换取消回报 |
-
-新增 SDK 场景覆盖：正速度转发、拒绝请求不改速度、0 不重置；yaw 不提前发、不重复发、完整新状态序列；后端 idle/相同新目标中断；超时/取消不追加控制，晚到 done 不恢复任务。
-
-可重复的联调脚本：[sdk_px4ctrl_yaw_test.py](../test/sdk_px4ctrl_yaw_test.py)。在同时包含 SDK 和新版 drone_control 的 ROS 环境 source 后执行：
+独立脚本使用真实 px4ctrl 和模拟 MAVROS/里程计，检查到点前偏航控制、位置独立完成、关闭后恢复新鲜 Planner 航向及取消后覆盖保留。在包含新版 drone_control 的本地工作区执行。脚本自建 11341 端口 master，进程退出时回收。
 
 ```bash
 python3 "$(rospack find spikive_control_sdk)/test/sdk_px4ctrl_yaw_test.py"
 ```
 
-脚本自建本机 11341 端口的隔离 master，发布模拟 MAVROS/里程计，不启动 MAVROS。以上在无网络容器内验证；未做实机或 Orin 飞行验证。
+实际飞行与实际航向达到的验证留待机载验收。

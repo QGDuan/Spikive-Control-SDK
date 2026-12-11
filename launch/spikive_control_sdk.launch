@@ -19,6 +19,11 @@
     <arg name="drone_id" value="$(arg drone_id)"/>
     <arg name="config_file" value="$(arg config_file)"/>
   </include>
+  <arg name="enable_obstacle" default="true"/>
+  <include if="$(arg enable_obstacle)" file="$(find spikive_control_sdk)/launch/obstacle.launch">
+    <arg name="drone_id" value="$(arg drone_id)"/>
+    <arg name="config_file" value="$(arg config_file)"/>
+  </include>
   <arg name="enable_localization" default="true"/>
   <include if="$(arg enable_localization)" file="$(find spikive_control_sdk)/launch/localization.launch">
     <arg name="drone_id" value="$(arg drone_id)"/>

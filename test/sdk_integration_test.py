@@ -3,6 +3,7 @@
 import copy
 import io
 import json
+import math
 import os
 import shutil
 import struct
@@ -21,7 +22,11 @@ from mavros_msgs.msg import State, ExtendedState, Altitude
 from nav_msgs.msg import Odometry
 from quadrotor_msgs.msg import GoalSet, PositionCommand
 from sensor_msgs.msg import PointCloud2, PointField
-from std_msgs.msg import String, Float64
+from std_msgs.msg import String
+from traj_utils.msg import GoalStatus as PlannerGoalStatus
+from traj_utils.msg import ObstacleEvent, ObstacleSector, YawOverride
+from traj_utils.srv import (PlanningSpeed, PlanningSpeedResponse, ReachDistance,
+    ObstacleClearance, ObstaclePolicy)
 from spikive_control_sdk.msg import (takeoffAction, takeoffGoal, landAction, landGoal,
     gotoAction, gotoGoal, return_homeAction, return_homeGoal,
     relocalizeAction, relocalizeGoal, FlightState, takeoffActionFeedback, landActionFeedback,
@@ -48,13 +53,14 @@ class Backend:
         self.odom_out, self.cloud_out = [], []
         self.feedbacks = {name: [] for name in ["takeoff", "land", "goto", "return_home"]}
         self.s = dict(ground=1, landed=True, tookoff=False, reached=False, returned=False,
-                      connected=True, armed=False, xyz=(0., 0., 0.))
+                      connected=True, armed=False, xyz=(0., 0., 0.), manual_state=False, pause_nav=False)
         self.publishers = {}
         for name, cls in [('state', State), ('extended_state', ExtendedState),
                           ('local_position/odom', Odometry), ('altitude', Altitude)]:
             self.publishers[name] = rospy.Publisher('/mavros/' + name, cls, queue_size=10)
         for key, topic, cls in [
             ('drone', '/drone_42_state', DroneState), ('nav', '/drone_42_visual_slam/odom', Odometry),
+            ('diagnostic', '/drone_42_planning/goal_status', PlannerGoalStatus),
             ('cloud', '/drone_42_cloud_registered', PointCloud2),
             ('trajectory', '/drone_42_planning/pos_cmd', PositionCommand),
             ('control', '/control', cmd), ('goal', '/goal_with_id', GoalSet),
@@ -84,14 +90,16 @@ class Backend:
         self.publishers['extended_state'].publish(ext)
         drone = DroneState(); drone.header.stamp = stamp
         for key in ['landed', 'tookoff', 'reached', 'returned']: setattr(drone, key, s[key])
-        self.publishers['drone'].publish(drone)
+        if not s.get('manual_state'):
+            self.publishers['drone'].publish(drone)
         odom = Odometry(); odom.header.stamp = stamp; odom.header.frame_id = 'world'; odom.child_frame_id = 'body'
         odom.pose.pose.orientation.w = 1
         odom.twist.twist.linear.x = 3; odom.twist.twist.linear.y = 4
         self.publishers['local_position/odom'].publish(odom)
         odom.pose.pose.position.x, odom.pose.pose.position.y, odom.pose.pose.position.z = s['xyz']
         odom.pose.covariance = [float(i) for i in range(36)]
-        self.publishers['nav'].publish(odom)
+        if not s.get('pause_nav'):
+            self.publishers['nav'].publish(odom)
         alt = Altitude(); alt.bottom_clearance = .7; self.publishers['altitude'].publish(alt)
         trajectory = PositionCommand(); trajectory.header.stamp = stamp
         self.publishers['trajectory'].publish(trajectory)
@@ -150,8 +158,9 @@ class Integration(unittest.TestCase):
 
     def setUp(self):
         self.optional_connections = []
+        self.enable_extensions()
         self.b.s.update(ground=1, landed=True, tookoff=False, reached=False, returned=False,
-                        connected=True, armed=False, xyz=(0., 0., 0.))
+                        connected=True, armed=False, xyz=(0., 0., 0.), manual_state=False, pause_nav=False)
         time.sleep(.1)
 
     def tearDown(self):
@@ -160,21 +169,42 @@ class Integration(unittest.TestCase):
             if client.get_state() in (GoalStatus.PENDING, GoalStatus.ACTIVE):
                 client.cancel_goal()
                 client.wait_for_result(rospy.Duration(2))
+        self.speed_gate.set()
+        self.speed_service.shutdown()
         for connection in self.optional_connections:
             connection.unregister()
         if self.optional_connections: time.sleep(.15)
 
     def enable_extensions(self):
         self.speeds, self.yaws = [], []
-        self.yaw_status = rospy.Publisher('/drone_42_control/yaw_override/status', String, queue_size=10, latch=True)
-        self.optional_connections = [self.yaw_status,
-            rospy.Subscriber('/drone_42_planning/max_vel', Float64, lambda m: self.speeds.append(m.data)),
-            rospy.Subscriber('/drone_42_control/yaw_override', Float64, lambda m: self.yaws.append(m.data))]
-        self.yaw_status.publish(String('done'))  # Simulate a latched completion from a previous request.
-        self.assertTrue(wait_for(lambda: self.yaw_status.get_num_connections() > 0))
+        self.speed_gate = threading.Event()
+        self.speed_gate.set()
+        self.speed_success = True
+        self.speed_transport_failure = False
+        self.speed_requests = []
+        self.speed_service = rospy.Service('/drone_42_ego_planner_node/planning_speed',
+                                           PlanningSpeed, self.on_speed)
+        self.optional_connections = [rospy.Subscriber('/drone_42_control/yaw_override',
+                                                     YawOverride, self.yaws.append)]
+        self.assertTrue(wait_for(lambda: self.optional_connections[0].get_num_connections() > 0))
         time.sleep(.2)
 
+    def on_speed(self, request):
+        self.speed_requests.append(request)
+        self.speed_gate.wait(5)
+        if self.speed_transport_failure:
+            raise rospy.ServiceException('injected transport failure')
+        speed = min(5., max(.2, request.max_speed))
+        if self.speed_success and request.set_speed:
+            self.speeds.append(speed)
+        return PlanningSpeedResponse(success=self.speed_success,
+            clamped=speed != request.max_speed, message='isolated planner response',
+            max_speed=speed, max_acceleration=.4 * speed, max_jerk=.6 * speed)
+
     def arrive(self, xyz):
+        self.b.s.update(reached=False)
+        self.assertTrue(wait_for(lambda: self.b.feedbacks['goto'] and
+                                 self.b.feedbacks['goto'][-1].reason == 'WAITING_FOR_REACHED'))
         self.b.s.update(xyz=xyz, reached=True)
 
     def wait_result(self, name, code=0):
@@ -207,6 +237,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(wire(self.b.cloud_out[-1]), wire(cloud))
 
     def test_02_unsupported_and_invalid_fields(self):
+        self.speed_service.shutdown()
+        self.optional_connections[0].unregister()
+        time.sleep(.3)
         before = len(self.b.commands)
         self.result('takeoff', takeoffGoal(target_altitude=1, timeout=1), 20)
         self.result('goto', gotoGoal(speed=1, timeout=1), 20)
@@ -254,9 +287,10 @@ class Integration(unittest.TestCase):
         self.airborne(); feedback = []
         c = self.clients['goto']; c.send_goal(gotoGoal(position=[5, 3, 2], timeout=3), feedback_cb=feedback.append)
         self.assertTrue(wait_for(lambda: self.b.goals and list(self.b.goals[-1].goal) == [5, 3, 2]))
-        self.b.s.update(reached=True)  # An old reached flag must not override this task's distance check.
+        self.b.s.update(xyz=(5., 3., 2.), reached=False)
         self.assertTrue(wait_for(lambda: self.b.flight_states and self.b.flight_states[-1].state == 4))
-        self.b.s.update(xyz=(5., 3., 2.), reached=True)
+        self.assertIsNone(c.get_result())
+        self.arrive((5., 3., 2.))
         self.assertTrue(c.wait_for_result(rospy.Duration(3))); self.assertTrue(c.get_result().success)
         self.assertTrue(wait_for(lambda: self.b.feedbacks['goto'][-1].state == 3))
         self.assertAlmostEqual(self.b.feedbacks['goto'][-1].distance_total, 0)
@@ -316,7 +350,7 @@ class Integration(unittest.TestCase):
         finally: self.b.subs[0] = rospy.Subscriber('/control', cmd, self.b.on_control)
 
     def test_11_goto_return_speed_and_native_default(self):
-        self.enable_extensions(); self.airborne()
+        self.airborne()
         c = self.clients['goto']
         c.send_goal(gotoGoal(position=[5, 3, 2], speed=.7, timeout=3))
         self.assertTrue(wait_for(lambda: self.speeds and self.b.goals and list(self.b.goals[-1].goal) == [5, 3, 2]))
@@ -336,67 +370,265 @@ class Integration(unittest.TestCase):
         self.b.s.update(xyz=(9., 8., 2.)); time.sleep(.12)
         self.b.s.update(returned=True); self.assertTrue(self.wait_result('return_home').success)
         self.assertEqual(len(self.speeds), 2)
+        self.assertEqual(len(self.yaws), 2)
+        self.assertTrue(all(not m.enabled for m in self.yaws))
+
+    def test_12_yaw_is_set_before_movement_and_false_clears_override(self):
+        self.airborne()
+        c = self.clients['goto']
+        goals = len(self.b.goals)
+        c.send_goal(gotoGoal(position=[5, 3, 2], speed=.6, yaw=4.5, yaw_enable=True, timeout=4))
+        self.assertTrue(wait_for(lambda: self.yaws))
+        self.assertTrue(self.yaws[0].enabled)
+        self.assertEqual(self.yaws[0].yaw, 4.5)
+        self.assertEqual(len(self.b.goals), goals)
+        self.assertTrue(wait_for(lambda: len(self.b.goals) > goals))
+        self.assertIsNone(c.get_result())
+        self.arrive((5., 3., 2.))
+        self.assertTrue(self.wait_result('goto').success)
+        self.assertEqual(len(self.yaws), 1)
+        c.send_goal(gotoGoal(position=[5, 3, 2], yaw_enable=False, timeout=.8))
+        self.wait_result('goto', 2)
+        self.assertEqual(len(self.yaws), 2)
+        self.assertFalse(self.yaws[-1].enabled)
+
+    def test_13_service_rejection_and_transport_failure_prevent_motion(self):
+        self.airborne()
+        commands, goals = len(self.b.commands), len(self.b.goals)
+        self.speed_success = False
+        self.result('goto', gotoGoal(position=[5, 3, 2], speed=1, yaw_enable=True, timeout=2), 12)
+        self.result('return_home', return_homeGoal(speed=1, timeout=2), 12)
+        self.speed_transport_failure = True
+        self.result('goto', gotoGoal(position=[5, 3, 2], speed=1, timeout=2), 12)
+        self.assertEqual(len(self.b.commands), commands)
+        self.assertEqual(len(self.b.goals), goals)
         self.assertEqual(self.yaws, [])
 
-    def test_12_yaw_requires_new_ordered_status_after_position(self):
-        self.enable_extensions(); self.airborne()
+    def test_14_service_delay_does_not_block_cancel_timeout_or_emergency(self):
+        self.airborne()
+        self.speed_gate.clear()
         c = self.clients['goto']
-        c.send_goal(gotoGoal(position=[5, 3, 2], speed=.6, yaw=4.5, yaw_enable=True, timeout=4))
-        self.assertTrue(wait_for(lambda: self.b.goals and list(self.b.goals[-1].goal) == [5, 3, 2]))
-        time.sleep(.25)
-        self.assertFalse(self.yaws); self.assertIsNone(c.get_result())
-        self.arrive((5., 3., 2.))
-        self.assertTrue(wait_for(lambda: self.yaws))
-        self.assertEqual(self.yaws, [4.5])  # No SDK axis/unit conversion.
-        self.assertIsNone(c.get_result())
-        self.yaw_status.publish(String('done')); time.sleep(.1)
-        self.assertIsNone(c.get_result())  # A stale/unrelated done cannot complete this task.
-        self.yaw_status.publish(String('pending')); time.sleep(.1)
-        self.yaw_status.publish(String('done')); time.sleep(.1)
-        self.assertIsNone(c.get_result())  # Must observe turning too.
-        self.yaw_status.publish(String('turning')); time.sleep(.1)
-        self.assertEqual(self.b.feedbacks['goto'][-1].state, 2)
-        self.yaw_status.publish(String('done'))
-        self.assertTrue(self.wait_result('goto').success)
-        self.assertEqual(len(self.yaws), 1)
-        # An identical next target with yaw disabled uses the existing positional contract.
-        c.send_goal(gotoGoal(position=[5, 3, 2], yaw_enable=False, timeout=2))
-        self.assertTrue(self.wait_result('goto').success)
-        self.assertEqual(len(self.yaws), 1)
-
-    def test_13_yaw_backend_reset_and_new_identical_goal_abort(self):
-        self.enable_extensions(); self.airborne(); self.arrive((5., 3., 2.))
-        c = self.clients['goto']
-        for reset in ['idle', 'goal', 'pending']:
-            before = len(self.yaws)
-            c.send_goal(gotoGoal(position=[5, 3, 2], yaw=1, yaw_enable=True, timeout=3))
-            self.assertTrue(wait_for(lambda: len(self.yaws) > before))
-            self.yaw_status.publish(String('pending')); time.sleep(.1)
-            if reset in ('idle', 'pending'): self.yaw_status.publish(String(reset))
-            else: self.b.publishers['goal'].publish(GoalSet(drone_id=42, goal=[5, 3, 2]))
-            self.assertFalse(self.wait_result('goto', 3).success)
-            self.assertEqual(c.get_state(), GoalStatus.ABORTED)
-
-    def test_14_yaw_timeout_cancel_and_late_done_do_not_control(self):
-        self.enable_extensions(); self.airborne(); self.arrive((5., 3., 2.))
-        c = self.clients['goto']
-        c.send_goal(gotoGoal(position=[5, 3, 2], yaw=1, yaw_enable=True, timeout=.8))
-        self.assertTrue(wait_for(lambda: self.yaws))
-        controls = len(self.b.commands)
-        self.yaw_status.publish(String('pending'))
+        commands, goals = len(self.b.commands), len(self.b.goals)
+        c.send_goal(gotoGoal(position=[5, 3, 2], speed=1, timeout=.2))
+        self.assertTrue(wait_for(lambda: self.speed_requests))
         self.wait_result('goto', 2)
-        self.assertEqual(len(self.b.commands), controls)
-        self.assertEqual(len(self.yaws), 1)
-        c.send_goal(gotoGoal(position=[5, 3, 2], yaw=2, yaw_enable=True, timeout=3))
-        self.assertTrue(wait_for(lambda: len(self.yaws) == 2))
-        self.yaw_status.publish(String('pending')); time.sleep(.1)
-        controls = len(self.b.commands)
-        c.cancel_goal(); self.wait_result('goto', 3)
-        self.yaw_status.publish(String('turning')); time.sleep(.05)
-        self.yaw_status.publish(String('done')); time.sleep(.15)
-        self.assertEqual(c.get_state(), GoalStatus.PREEMPTED)
-        self.assertEqual(len(self.b.commands), controls)
-        self.assertEqual(len(self.yaws), 2)
+        self.result('goto', gotoGoal(position=[6, 3, 2], timeout=2), 21)
+        self.speed_gate.set()
+        self.assertTrue(wait_for(lambda: self.speeds))
+        time.sleep(.3)
+        self.assertEqual(len(self.b.commands), commands)
+        self.assertEqual(len(self.b.goals), goals)
+        self.assertEqual(self.yaws, [])
+
+        self.speed_gate.clear()
+        before = len(self.speed_requests)
+        c.send_goal(gotoGoal(position=[5, 3, 2], speed=2, timeout=3))
+        self.assertTrue(wait_for(lambda: len(self.speed_requests) > before))
+        c.cancel_goal()
+        self.wait_result('goto', 3)
+        self.speed_gate.set()
+        time.sleep(.3)
+        self.assertEqual(len(self.b.commands), commands)
+        self.assertEqual(len(self.b.goals), goals)
+        self.assertEqual(self.yaws, [])
+
+        self.b.publishers['goal'].publish(GoalSet(drone_id=42, goal=[0, 0, 2]))
+        time.sleep(.15)
+        goals = len(self.b.goals)
+        self.speed_gate.clear()
+        before = len(self.speed_requests)
+        self.clients['return_home'].send_goal(return_homeGoal(speed=1, timeout=3))
+        self.assertTrue(wait_for(lambda: len(self.speed_requests) > before))
+        started = time.monotonic()
+        self.assertTrue(self.emergency(1).success)
+        self.assertLess(time.monotonic() - started, .5)
+        self.wait_result('return_home', 3)
+        self.speed_gate.set()
+        time.sleep(.3)
+        self.assertEqual(self.b.commands[commands:], [5])
+        self.assertEqual(len(self.b.goals), goals)
+
+    def test_15_clamped_speed_and_recheck_after_service(self):
+        self.airborne()
+        c = self.clients['goto']
+        c.send_goal(gotoGoal(position=[5, 3, 2], speed=8, timeout=3))
+        self.assertTrue(wait_for(lambda: self.yaws))
+        self.assertEqual(self.speeds, [5.])
+        self.assertTrue(self.speed_requests[0].set_speed)
+        self.assertTrue(wait_for(lambda: self.b.goals and self.b.feedbacks['goto'][-1].reason == 'WAITING_FOR_REACHED'))
+        self.arrive((5., 3., 2.))
+        self.assertTrue(self.wait_result('goto').success)
+
+        self.speed_gate.clear()
+        commands, yaws = len(self.b.commands), len(self.yaws)
+        c.send_goal(gotoGoal(position=[6, 3, 2], speed=1, timeout=2))
+        self.assertTrue(wait_for(lambda: len(self.speed_requests) == 2))
+        self.b.s.update(connected=False)
+        time.sleep(.15)
+        self.speed_gate.set()
+        self.wait_result('goto', 12)
+        self.assertEqual(len(self.b.commands), commands)
+        self.assertEqual(len(self.yaws), yaws)
+
+    def test_16_reached_requires_ordered_post_dispatch_edge(self):
+        self.airborne()
+        self.b.s.update(reached=True, manual_state=True)
+        stale = rospy.Time.now()
+        feedback = []
+        c = self.clients['goto']
+        c.send_goal(gotoGoal(position=[50, 30, 20], timeout=4), feedback_cb=feedback.append)
+        self.assertTrue(wait_for(lambda: feedback and feedback[-1].reason == 'WAITING_FOR_REACHED_RESET'))
+
+        def publish(stamp, reached):
+            msg = DroneState(reached=reached, landed=False)
+            msg.header.stamp = stamp
+            self.b.publishers['drone'].publish(msg)
+
+        now = rospy.Time.now()
+        publish(stale, False)
+        publish(now, True)
+        publish(now - rospy.Duration(.01), False)
+        publish(now, False)
+        publish(rospy.Time.now(), True)
+        time.sleep(.15)
+        self.assertEqual(feedback[-1].reason, 'WAITING_FOR_REACHED_RESET')
+        self.assertIsNone(c.get_result())
+        publish(rospy.Time.now(), False)
+        self.assertTrue(wait_for(lambda: feedback[-1].reason == 'WAITING_FOR_REACHED'))
+        self.assertGreater(feedback[-1].distance_total, 50.)
+        self.b.s.update(pause_nav=True)
+        self.assertTrue(wait_for(lambda: math.isnan(feedback[-1].distance_total)))
+        publish(rospy.Time.now(), True)
+        self.assertTrue(self.wait_result('goto').success)
+
+    def test_17_goal_status_failure_and_waiting_reason(self):
+        self.airborne()
+        feedback = []
+        old_stamp = rospy.Time.now()
+        c = self.clients['goto']
+        c.send_goal(gotoGoal(position=[5, 3, 2], timeout=0), feedback_cb=feedback.append)
+        self.assertTrue(wait_for(lambda: feedback and feedback[-1].reason == 'WAITING_FOR_REACHED'))
+
+        def report(reason, failed, x=5., frame='world', stamp=None):
+            msg = PlannerGoalStatus(goal_unexecutable=failed, reason=reason)
+            msg.header.stamp = stamp or rospy.Time.now()
+            msg.header.frame_id = frame
+            msg.goal.x, msg.goal.y, msg.goal.z = x, 3., 2.
+            self.b.publishers['diagnostic'].publish(msg)
+
+        report('OLD', True, stamp=old_stamp)
+        report('OTHER_GOAL', True, x=5.001)
+        report('OTHER_FRAME', True, frame='map')
+        report('INVALID', True, x=float('nan'))
+        report('GOAL_NOT_MARKED_OCCUPIED', False)
+        report('WAITING_FOR_RESUME_ACK', False, x=5.00005)
+        self.assertTrue(wait_for(lambda: feedback[-1].reason == 'WAITING_FOR_RESUME_ACK'))
+        self.assertIsNone(c.get_result())
+        report('ASTAR_BUDGET_EXCEEDED', True)
+        self.assertIn('ASTAR_BUDGET_EXCEEDED', self.wait_result('goto', 12).message)
+        self.assertEqual(c.get_state(), GoalStatus.ABORTED)
+
+    def test_18_repeated_true_until_cancel(self):
+        self.airborne()
+        self.b.s.update(reached=True)
+        feedback = []
+        c = self.clients['goto']
+        c.send_goal(gotoGoal(position=[0, 0, 0], timeout=0), feedback_cb=feedback.append)
+        self.assertTrue(wait_for(lambda: feedback and feedback[-1].reason == 'WAITING_FOR_REACHED_RESET'))
+        time.sleep(.3)
+        self.assertIsNone(c.get_result())
+        c.cancel_goal()
+        self.wait_result('goto', 3)
+
+    def test_19_obstacle_service_forwarding(self):
+        cases = (
+            ('reach_distance', '/drone_42_px4ctrl_node/reach_distance', ReachDistance,
+             [True, .6], [False, 0.], [True, -1.], [True, 'active', .6]),
+            ('obstacle_clearance', '/drone_42_ego_planner_node/obstacle_clearance', ObstacleClearance,
+             [True, .5], [False, 0.], [True, 9.], [True, 'active', .5, .48, .125, .25, .125, 1.75]),
+            ('obstacle_policy', '/drone_42_ego_planner_node/planning_obstacle_policy', ObstaclePolicy,
+             [True, 'stop'], [False, ''], [True, 'invalid'], [True, 'stop', 'active']),
+        )
+        for name, backend, typ, setting, query, invalid, values in cases:
+            with self.subTest(service=name):
+                endpoint = '/nav/config/' + name
+                rospy.wait_for_service(endpoint, 3)
+                call = rospy.ServiceProxy(endpoint, typ)
+                with self.assertRaises(rospy.ServiceException):
+                    call(*query)
+                requests = []
+                valid = typ._response_class(*values)
+                rejected = copy.deepcopy(valid)
+                rejected.success = False
+                rejected.message = 'backend rejected input'
+
+                def handle(request):
+                    requests.append(wire(request))
+                    return rejected if request == typ._request_class(*invalid) else valid
+
+                server = rospy.Service(backend, typ, handle)
+                try:
+                    for args, expected in ((setting, valid), (query, valid), (invalid, rejected)):
+                        self.assertEqual(wire(call(*args)), wire(expected))
+                        self.assertEqual(requests[-1], wire(typ._request_class(*args)))
+                finally:
+                    server.shutdown()
+
+    def test_20_obstacle_event_and_flight_feedback_during_slow_call(self):
+        entered, release = threading.Event(), threading.Event()
+        def handle(_):
+            entered.set()
+            release.wait(5)
+            return ReachDistance._response_class(True, 'complete', .4)
+
+        service = rospy.Service('/drone_42_px4ctrl_node/reach_distance', ReachDistance, handle)
+        self.addCleanup(service.shutdown)
+        result = []
+        proxy = rospy.ServiceProxy('/nav/config/reach_distance', ReachDistance)
+        worker = threading.Thread(target=lambda: result.append(proxy(False, 0.)))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.airborne()
+            feedback = []
+            self.clients['goto'].send_goal(gotoGoal(position=[8, 2, 1], timeout=3),
+                                          feedback_cb=feedback.append)
+            self.assertTrue(wait_for(lambda: feedback and feedback[-1].reason == 'WAITING_FOR_REACHED'))
+            self.b.s.update(reached=True)
+            self.assertTrue(self.wait_result('goto').success)
+
+            source = rospy.Publisher('/drone_42_planning/obstacle_event', ObstacleEvent, queue_size=10)
+            received, original = [], []
+            subs = [rospy.Subscriber(source.resolved_name, ObstacleEvent, original.append),
+                    rospy.Subscriber('/nav/data/obstacle', ObstacleEvent, received.append)]
+            try:
+                self.assertTrue(wait_for(lambda: source.get_num_connections() >= 2 and subs[1].get_num_connections()))
+                event = ObstacleEvent(event_id=123, action=ObstacleEvent.BRAKE, reason='blocking',
+                                      map_frame='world', pose_valid=True, yaw=.5,
+                                      has_blocking_point=True, scan_radius_m=5., clearance_m=.5)
+                event.header.frame_id = 'yaw_flu'
+                event.header.stamp = rospy.Time.now()
+                event.map_stamp = event.header.stamp - rospy.Duration(.1)
+                event.odom_stamp = event.header.stamp - rospy.Duration(.02)
+                event.origin.z, event.blocking_point_body.x = 3., 1.2
+                event.sectors = []
+                for i in range(10):
+                    sector = ObstacleSector(direction=i, state=i % 3)
+                    sector.distance_m = i / 2. if sector.state == ObstacleSector.OBSTACLE else float('nan')
+                    sector.nearest_point_body.x = sector.distance_m
+                    event.sectors.append(sector)
+                source.publish(event)
+                self.assertTrue(wait_for(lambda: original and received))
+                self.assertEqual(wire(received[-1]), wire(original[-1]))
+                self.assertFalse(received[-1]._connection_header.get('latching') == '1')
+                self.assertTrue(worker.is_alive())
+            finally:
+                for sub in subs: sub.unregister()
+                source.unregister()
+        finally:
+            release.set()
+            worker.join(3)
+        self.assertTrue(result and result[0].success)
 
 
 if __name__ == '__main__':
